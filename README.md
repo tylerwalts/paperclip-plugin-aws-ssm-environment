@@ -1,7 +1,7 @@
 # paperclip-plugin-aws-ssm-environment
 
-[![CI](https://github.com/tylerwalters-crx/paperclip-plugin-aws-ssm-environment/actions/workflows/ci.yml/badge.svg)](https://github.com/tylerwalters-crx/paperclip-plugin-aws-ssm-environment/actions/workflows/ci.yml)
-[![Nightly SDK compat](https://github.com/tylerwalters-crx/paperclip-plugin-aws-ssm-environment/actions/workflows/nightly-compat.yml/badge.svg)](https://github.com/tylerwalters-crx/paperclip-plugin-aws-ssm-environment/actions/workflows/nightly-compat.yml)
+[![CI](https://github.com/tylerwalts/paperclip-plugin-aws-ssm-environment/actions/workflows/ci.yml/badge.svg)](https://github.com/tylerwalts/paperclip-plugin-aws-ssm-environment/actions/workflows/ci.yml)
+[![Nightly SDK compat](https://github.com/tylerwalts/paperclip-plugin-aws-ssm-environment/actions/workflows/nightly-compat.yml/badge.svg)](https://github.com/tylerwalts/paperclip-plugin-aws-ssm-environment/actions/workflows/nightly-compat.yml)
 
 Run Paperclip agents on a **persistent EC2 or hybrid instance over AWS Systems
 Manager** — no inbound SSH, no open ports, no key management. The plugin
@@ -72,7 +72,7 @@ Replace `YOUR-OUTPUT-BUCKET` with the bucket name configured in
 ### 3. Install the plugin
 
 ```bash
-git clone https://github.com/tylerwalters-crx/paperclip-plugin-aws-ssm-environment
+git clone https://github.com/tylerwalts/paperclip-plugin-aws-ssm-environment
 cd paperclip-plugin-aws-ssm-environment
 npm install && npm run build
 paperclipai plugin install "$PWD"

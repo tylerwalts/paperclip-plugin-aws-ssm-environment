@@ -12,6 +12,20 @@ Unlike sandbox providers that create and destroy machines, this driver targets
 a long-lived host you own (for example, an AI bastion box inside a private
 VPC). Paperclip never creates, stops, or terminates the instance.
 
+## Why use this
+
+- **Agents run inside your network.** They reach private databases, internal
+  APIs, and VPC-only services the same way any other workload in your account
+  does, which a laptop or third-party cloud sandbox can't.
+- **No SSH, and everything is audited.** Access goes through IAM instead of
+  keys, the security group can be egress-only, and every agent command is an
+  SSM `SendCommand` recorded in CloudTrail.
+- **A persistent host, not a throwaway sandbox.** Toolchains, caches, and
+  workspaces survive between runs, and the target can be an EC2 instance you
+  already have or an on-prem machine registered through SSM hybrid activation.
+- **No Paperclip fork.** It installs as a standard plugin on any self-hosted
+  Paperclip, and nightly CI tracks the SDK's `latest` and `canary` releases.
+
 ## Where this works
 
 - ✅ Self-hosted Paperclip instances (installed from a local path)

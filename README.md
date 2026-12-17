@@ -20,9 +20,71 @@ VPC). Paperclip never creates, stops, or terminates the instance.
 - ❌ Cloud-managed Paperclip instances (external plugin installs are blocked by policy)
 - ❌ Windows targets (commands run via `AWS-RunShellScript`/bash)
 
+## Quick start
+
+You need a host for the agents to run on. [`infra/ai-bastion`](infra/ai-bastion)
+defines a minimal one: a single CloudFormation template that creates an
+SSM-only Ubuntu instance, an output bucket, and an IAM policy for the Paperclip
+host. It deploys with only the AWS CLI. If you already have an instance, skip
+to [Setup](#setup).
+
+### Option A: let your coding agent do it
+
+Paste this into Claude Code, or into any agent that can run shell commands
+(Codex, Gemini CLI, and so on), from a directory where it can clone the repo:
+
+````text
+Set up the paperclip-plugin-aws-ssm-environment plugin for me, including the
+AI bastion host it runs agents on.
+
+1. Clone https://github.com/tylerwalts/paperclip-plugin-aws-ssm-environment
+   (or use the current directory if it is already that repo). Read README.md
+   and infra/ai-bastion/README.md. Those are the runbook. Follow them rather
+   than improvising.
+2. Check prerequisites: AWS CLI v2, jq, session-manager-plugin, Node.js and
+   the paperclipai CLI. Tell me what's missing and how to install it. Don't
+   install system packages without asking.
+3. Ask me which AWS profile and region to use. Confirm the credentials work
+   with `aws sts get-caller-identity`. If they're expired (for example SSO),
+   ask me to log in myself. Don't try to handle credentials for me.
+4. Show me what `infra/ai-bastion/bastion.sh deploy` will create, including
+   the rough monthly cost and any parameter overrides you suggest (subnet,
+   instance type, ClaudeAuth, NpmPackages). Wait for my go-ahead, then run it.
+   It takes several minutes.
+5. Ask which IAM user or role the Paperclip host's AWS credentials belong to,
+   and attach the PaperclipHostPolicyArn from the deploy output to it. Get my
+   confirmation before changing IAM.
+6. Build and install the plugin (`npm install && npm run build && paperclipai
+   plugin install "$PWD"`) if Paperclip runs on this machine. Otherwise, tell
+   me the commands to run on the Paperclip host.
+7. Finish with the exact values for Company -> Environments -> New -> AWS SSM
+   (from `bastion.sh config`), and remind me to click "Test connection".
+
+If any step fails, stop, show me the error, and propose a fix. Don't work
+around it silently.
+````
+
+### Option B: do it yourself
+
+```bash
+git clone https://github.com/tylerwalts/paperclip-plugin-aws-ssm-environment
+cd paperclip-plugin-aws-ssm-environment
+export AWS_PROFILE=my-profile AWS_REGION=us-east-1
+
+./infra/ai-bastion/bastion.sh deploy
+```
+
+`deploy` waits for the instance to finish bootstrapping, then prints the values
+for the Paperclip environment form and the policy ARN to attach to the
+Paperclip host's credentials. After that, continue with
+[step 2](#2-prepare-the-paperclip-host) below. Step 1 is already done, and the
+stack's `PaperclipHostPolicy` replaces the hand-written policy there.
+
 ## Setup
 
 ### 1. Prepare the target instance
+
+Skip this step if you deployed `infra/ai-bastion`. Otherwise, the instance needs the following:
 
 - The instance runs the SSM agent and is **Online** in Systems Manager.
 - Its instance profile includes `AmazonSSMManagedInstanceCore`.

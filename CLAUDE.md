@@ -42,3 +42,7 @@ The JSON Schema in `src/manifest.ts` drives the host UI form and the manifest co
 `@paperclipai/plugin-sdk` and `@paperclipai/shared` are pinned through the lockfile. The `nightly-compat.yml` workflow re-runs verify against the SDK's `latest` and `canary` dist-tags and opens `compat`-labeled issues when either fails (see `docs/COMPATIBILITY.md`). When fixing a red `latest`, bump the pins in the same PR. Host constants that the plugin mirrors instead of importing, such as the bridge channel env var, are duplicated in `plugin.ts` on purpose: the plugin builds against the SDK alone.
 
 `MIGRATION_PLAN.md` explains why the driver is a `sandbox_provider` and lists the host-side code paths it relies on. Its `file:line` references point into a separate Paperclip checkout.
+
+## Reference bastion (`infra/ai-bastion`)
+
+A plain CloudFormation template plus `bastion.sh`, deliberately kept to the AWS CLI alone (no CDK/Terraform/Node). The README's agent-setup prompt treats `infra/ai-bastion/README.md` as its runbook, so keep the two in step. It isn't covered by `npm run verify`; check changes with `uvx cfn-lint infra/ai-bastion/template.yaml` and `shellcheck infra/ai-bastion/bastion.sh`. User data sits inside a YAML block scalar, so heredoc bodies and terminators have to start at the block's base indent.

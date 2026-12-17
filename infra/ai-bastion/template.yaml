@@ -1,0 +1,239 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Minimal AI bastion for paperclip-plugin-aws-ssm-environment: one Ubuntu EC2
+  instance reachable only over SSM (no inbound ports, no SSH keys), an S3
+  bucket for large command output, and an IAM policy for the Paperclip host.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for the instance. bastion.sh defaults to the default VPC.
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: >-
+      Subnet with outbound internet access (public subnet, or private subnet
+      with a NAT gateway). The instance needs egress to reach SSM and npm.
+  AssignPublicIp:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: "true for a public subnet, false for a private subnet behind NAT."
+  ImageId:
+    Type: AWS::EC2::Image::Id
+    Description: >-
+      Ubuntu 24.04 AMI. bastion.sh resolves the latest one on first deploy and
+      keeps it on updates, so a later deploy never replaces the instance (and
+      its workspace) just because Canonical published a newer image.
+  InstanceType:
+    Type: String
+    Default: t3.large
+  VolumeSizeGb:
+    Type: Number
+    Default: 50
+    MinValue: 20
+  TagValue:
+    Type: String
+    Default: ai-bastion
+    Description: Value of the PaperclipAgent tag the plugin resolves the instance by.
+  WorkspacePath:
+    Type: String
+    Default: /opt/paperclip
+    Description: Directory on the instance where Paperclip creates agent workspaces.
+  NpmPackages:
+    Type: String
+    Default: "@anthropic-ai/claude-code"
+    Description: >-
+      Space-separated agent CLIs to install globally, e.g.
+      "@anthropic-ai/claude-code @openai/codex @google/gemini-cli".
+  ClaudeAuth:
+    Type: String
+    AllowedValues: [bedrock, none]
+    Default: bedrock
+    Description: >-
+      bedrock: grant the instance role Bedrock invoke and point Claude Code at
+      Bedrock (no API key on the box). none: bring your own auth, e.g. set
+      ANTHROPIC_API_KEY in the Paperclip agent's environment.
+
+Conditions:
+  UseBedrock: !Equals [!Ref ClaudeAuth, bedrock]
+
+Resources:
+  # No ingress rules: SSM is outbound-only from the instance.
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "${AWS::StackName} - egress only"
+      VpcId: !Ref VpcId
+
+  OutputBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireCommandOutput
+            Status: Enabled
+            ExpirationInDays: 14
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      Policies:
+        - PolicyName: ssm-command-output
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:PutObjectAcl]
+                Resource: !Sub "${OutputBucket.Arn}/ssm-output/*"
+              - Effect: Allow
+                Action: [s3:GetEncryptionConfiguration, s3:GetBucketLocation]
+                Resource: !GetAtt OutputBucket.Arn
+        - !If
+          - UseBedrock
+          - PolicyName: bedrock-invoke
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - bedrock:InvokeModel
+                    - bedrock:InvokeModelWithResponseStream
+                    - bedrock:ListInferenceProfiles
+                    - bedrock:GetInferenceProfile
+                  Resource: "*"
+          - !Ref AWS::NoValue
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      MetadataOptions:
+        HttpTokens: required
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          SubnetId: !Ref SubnetId
+          GroupSet: [!Ref SecurityGroup]
+          AssociatePublicIpAddress: !Ref AssignPublicIp
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: !Ref VolumeSizeGb
+            VolumeType: gp3
+            Encrypted: true
+      Tags:
+        - { Key: Name, Value: !Ref TagValue }
+        - { Key: PaperclipAgent, Value: !Ref TagValue }
+      # Ubuntu's AMI already runs the SSM agent. Everything here only installs
+      # the agent CLIs; `cloud-init status` reports when it is done.
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+
+          apt-get update -y
+          apt-get install -y ca-certificates curl git jq unzip ripgrep build-essential
+          curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
+          apt-get install -y nodejs
+          npm install -g ${NpmPackages}
+
+          mkdir -p "${WorkspacePath}"
+
+          # SSM runs commands as root, possibly without HOME. Claude Code refuses
+          # --dangerously-skip-permissions as root unless IS_SANDBOX=1, which is
+          # accurate here: the box exists only to run agents.
+          if [ -x /usr/bin/claude ]; then
+            cat > /usr/local/bin/claude <<'EOF'
+          #!/bin/sh
+          [ -n "$HOME" ] || export HOME=/root
+          export IS_SANDBOX=1
+          exec /usr/bin/claude "$@"
+          EOF
+            chmod 755 /usr/local/bin/claude
+          fi
+
+          # Managed settings apply regardless of HOME or which user runs claude.
+          if [ "${ClaudeAuth}" = "bedrock" ]; then
+            mkdir -p /etc/claude-code
+            cat > /etc/claude-code/managed-settings.json <<EOF
+          {"env": {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "${AWS::Region}"}}
+          EOF
+          fi
+
+  # Attach this to the IAM user or role whose credentials the Paperclip host
+  # uses. bastion.sh prints the exact command after deploy.
+  PaperclipHostPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: !Sub "Lets a Paperclip host drive the ${AWS::StackName} bastion over SSM"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: [ssm:DescribeInstanceInformation, ssm:GetCommandInvocation]
+            Resource: "*"
+          - Effect: Allow
+            Action: ssm:SendCommand
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Instance}"
+              - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-RunShellScript"
+          - Effect: Allow
+            Action: ssm:StartSession
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Instance}"
+              - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-StartInteractiveCommand"
+          - Effect: Allow
+            Action: ssm:TerminateSession
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:session/*"
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub "${OutputBucket.Arn}/ssm-output/*"
+          # Without ListBucket a missing object reads as 403 instead of 404,
+          # which the plugin can't tell apart from a permissions problem.
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt OutputBucket.Arn
+
+Outputs:
+  Region:
+    Value: !Ref AWS::Region
+  TagKey:
+    Value: PaperclipAgent
+  TagValue:
+    Value: !Ref TagValue
+  RemoteWorkspacePath:
+    Value: !Ref WorkspacePath
+  OutputS3Bucket:
+    Value: !Ref OutputBucket
+  InstanceId:
+    Value: !Ref Instance
+  PaperclipHostPolicyArn:
+    Value: !Ref PaperclipHostPolicy

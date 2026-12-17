@@ -14,3 +14,6 @@
   Claude CLI invocations; `awsProfile` is recorded in lease metadata (fixes a
   latent core bug where execute-time profile lookup always missed); lease
   resume is supported.
+- `infra/ai-bastion`: minimal CloudFormation bastion (SSM-only Ubuntu host,
+  output bucket, scoped Paperclip host policy) plus `bastion.sh` to deploy and
+  operate it, and an agent-assisted setup prompt in the README.

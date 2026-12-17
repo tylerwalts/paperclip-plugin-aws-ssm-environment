@@ -21,6 +21,13 @@ stop, or terminate the instance. You own its lifecycle.
 - **Persistent host.** Toolchains, caches, and workspaces persist between
   runs. The target can be an existing EC2 instance or an on-prem host
   registered through SSM hybrid activation.
+- **Resource-intensive tools.** Size the instance for the workload. Agents can
+  run builds, test suites, containers, or GPU jobs that exceed a laptop or a
+  hosted sandbox.
+- **Shared host with developers.** A human developer can work on the same
+  instance through SSM Session Manager. The developer and the agents share
+  files, toolchains, and running services. Use this for pairing, review, or
+  handoff between agent and human.
 - **Standard plugin.** No Paperclip fork is required. Nightly CI tests against
   the SDK's `latest` and `canary` releases.
 

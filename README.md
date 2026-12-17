@@ -116,7 +116,13 @@ bucket, long agent runs risk truncated output. The instance role needs
 - **Credential errors from the worker** — plugin workers run with a stripped
   environment. Credentials resolve from the daemon user's home directory
   (`~/.aws`); `AWS_*` environment variables set for the server process are not
-  visible to the worker. Prefer a named `awsProfile`.
+  visible to the worker. Prefer a named `awsProfile`. On ECS/Fargate this
+  matters most: the task role is reachable only through
+  `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, which the worker never sees. Have
+  the container's entrypoint write a profile whose `credential_process` fetches
+  `http://169.254.170.2<relative URI>` (the URI baked in at boot, and absolute
+  paths, since the worker has no `PATH`), then set `awsProfile` to it. EC2 hosts
+  need nothing: the default chain reaches the instance profile through IMDS.
 - **Output cut off at 24 KB** — configure `outputS3Bucket`.
 
 ## Keeping up with Paperclip core

@@ -7,7 +7,13 @@ import {
   GetCommandInvocationCommand,
 } from "@aws-sdk/client-ssm";
 import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
-import { SsmDriverError, resolveSsmInstanceByTag, runSsmCommand } from "../ssm-client.js";
+import {
+  SSM_TERMINAL_INSTANCE_HINT,
+  SsmDriverError,
+  isTerminalSsmInstanceError,
+  resolveSsmInstanceByTag,
+  runSsmCommand,
+} from "../ssm-client.js";
 
 const ssmMock = mockClient(SSMClient);
 const s3Mock = mockClient(S3Client);
@@ -190,6 +196,57 @@ describe("ssm-client helpers", () => {
 
       expect(result.exitCode).toBeNull();
       expect(result.timedOut).toBe(true);
+    });
+  });
+
+  describe("terminal instance errors", () => {
+    it("recognizes the errors that mean retrying can never help", () => {
+      // A terminated instance is the case that matters: the bridge retried
+      // SendCommand against one ~320 times a minute, exhausting the account's
+      // SendCommand quota so that every other SSM call — including the lease
+      // acquisition meant to replace it — failed with "Rate exceeded".
+      for (const err of [
+        Object.assign(new Error("boom"), { name: "InvalidInstanceId" }),
+        Object.assign(new Error("boom"), { name: "TargetNotConnected" }),
+        new Error("InvalidInstanceId: i-0c884f84979ca2b11 not found"),
+        new Error("Instances [[i-123]] not in a valid state for account 1234"),
+      ]) {
+        expect(isTerminalSsmInstanceError(err), String(err)).toBe(true);
+      }
+    });
+
+    it("does not treat throttling or transient faults as terminal", () => {
+      // Throttling is precisely the case that SHOULD be retried (with backoff),
+      // so misclassifying it here would turn a recoverable burst into a hard
+      // failure.
+      for (const err of [
+        Object.assign(new Error("Rate exceeded"), { name: "ThrottlingException" }),
+        new Error("Rate exceeded"),
+        new Error("socket hang up"),
+        Object.assign(new Error("nope"), { name: "AccessDeniedException" }),
+      ]) {
+        expect(isTerminalSsmInstanceError(err), String(err)).toBe(false);
+      }
+    });
+
+    it("marks a terminal SendCommand failure so callers can stop retrying", async () => {
+      ssmMock.on(SendCommandCommand).rejects(
+        Object.assign(new Error("Instance i-dead not found"), { name: "InvalidInstanceId" }),
+      );
+      await expect(
+        runSsmCommand({ region: "us-east-1", awsProfile: null, instanceId: "i-dead", command: "whoami" }),
+      ).rejects.toMatchObject({ message: expect.stringContaining(SSM_TERMINAL_INSTANCE_HINT) });
+    });
+
+    it("leaves a throttled failure unmarked so it stays retryable", async () => {
+      ssmMock.on(SendCommandCommand).rejects(
+        Object.assign(new Error("Rate exceeded"), { name: "ThrottlingException" }),
+      );
+      await expect(
+        runSsmCommand({ region: "us-east-1", awsProfile: null, instanceId: "i-abc123", command: "whoami" }),
+      ).rejects.toMatchObject({
+        message: expect.not.stringContaining(SSM_TERMINAL_INSTANCE_HINT),
+      });
     });
   });
 

@@ -10,6 +10,7 @@ import type {
   PluginEnvironmentExecuteParams,
 } from "@paperclipai/plugin-sdk";
 import { parseSsmDriverConfig, requireSsmDriverConfig, type SsmDriverConfig } from "./config.js";
+import { BridgeIdleBackoff } from "./bridge-idle-backoff.js";
 import { shellQuoteForSsm } from "./shell.js";
 import {
   assertSsmCliAvailable,
@@ -60,6 +61,30 @@ async function resolveInstanceAndWorkspace(config: SsmDriverConfig): Promise<{
     platformType: resolved.platformType,
     remoteCwd: result.stdout.trim() || remoteWorkspacePath,
   };
+}
+
+/**
+ * Env var Paperclip sets on sandbox callback bridge control commands, and its
+ * value. Mirrors `SANDBOX_EXEC_CHANNEL_ENV` / `SANDBOX_EXEC_CHANNEL_BRIDGE` in
+ * the host's adapter-utils; duplicated rather than imported because the plugin
+ * builds standalone against the plugin SDK only.
+ */
+const SANDBOX_EXEC_CHANNEL_ENV = "PAPERCLIP_SANDBOX_EXEC_CHANNEL";
+const SANDBOX_EXEC_CHANNEL_BRIDGE = "bridge";
+
+/**
+ * Ceiling for a bridge control message. These are queue polls and small
+ * file reads/writes that either answer in seconds or are not going to answer;
+ * letting them inherit a multi-hour run timeout only means a stuck one holds a
+ * slot until the run ends.
+ */
+const BRIDGE_CONTROL_TIMEOUT_MS = 60_000;
+
+/** Slows an idle bridge's queue polls; see bridge-idle-backoff.ts. */
+const bridgeIdleBackoff = new BridgeIdleBackoff();
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 const plugin = definePlugin({
@@ -186,8 +211,12 @@ const plugin = definePlugin({
     const cmd = params.command;
     const args = params.args ?? [];
     let scriptBody: string;
-    if ((cmd === "bash" || cmd === "sh") && args[0] === "-c" && args.length >= 2) {
-      scriptBody = args.slice(1).join(" ");
+    // A bare `sh -c <body>` runs the body directly in SSM's shell. Arguments
+    // after the body are the script's $0 and positional parameters, not more
+    // script text, so with any present the shell must be invoked for real.
+    // Paperclip's execution-target Git probe sends `sh -c <probe> <name> <mode>`.
+    if ((cmd === "bash" || cmd === "sh") && args[0] === "-c" && args.length === 2) {
+      scriptBody = args[1]!;
     } else {
       const argsStr = args.length
         ? " " + args.map((a) => shellQuoteForSsm(a)).join(" ")
@@ -196,12 +225,42 @@ const plugin = definePlugin({
     }
     const fullCommand = `cd ${shellQuoteForSsm(cwd)} && ${envPrefix}${scriptBody}`;
 
+    // Paperclip's sandbox callback bridge marks its own control-plane traffic
+    // with this env var. Those messages are the queue poll, the request read,
+    // and the response write — small by construction (the bridge caps request
+    // and response bodies) and issued continuously for the whole run.
+    const isBridgeControlMessage = params.env?.[SANDBOX_EXEC_CHANNEL_ENV] === SANDBOX_EXEC_CHANNEL_BRIDGE;
+
     // GetCommandInvocation truncates stdout/stderr at 24KB. Long-running
     // commands are the ones that produce large output, so when a bucket is
     // configured, capture output via S3 above the configured timeout threshold.
-    const timeoutMs = params.timeoutMs ?? 60_000;
+    //
+    // Bridge control messages are exempt on both counts, and it matters far
+    // more than it looks. They inherit the *agent run* timeout (hours), so the
+    // threshold test below would be true for every one of them, sending each
+    // through the S3 path — which costs roughly four SendCommands (chunked
+    // stdin upload, decode, exec) instead of one. At the bridge's poll cadence
+    // that is ~40 SendCommands/second for as long as a run lives, which
+    // exhausts the account's Run Command rate quota and makes every SSM call in
+    // the deployment fail with "Rate exceeded" — including the lease
+    // acquisition for the next run. Keep control traffic on the cheap single
+    // SendCommand path, and bound its timeout so a wedged poll cannot sit on a
+    // multi-hour deadline.
+    const rawTimeoutMs = params.timeoutMs ?? 60_000;
+    const timeoutMs = isBridgeControlMessage
+      ? Math.min(rawTimeoutMs, BRIDGE_CONTROL_TIMEOUT_MS)
+      : rawTimeoutMs;
     const useLargeOutput =
-      config.outputS3Bucket !== null && timeoutMs > config.largeOutputTimeoutThresholdMs;
+      !isBridgeControlMessage
+      && config.outputS3Bucket !== null
+      && timeoutMs > config.largeOutputTimeoutThresholdMs;
+
+    // One counter per lease: every bridge on a lease polls the same host.
+    const backoffKey = params.lease.providerLeaseId ?? instanceId;
+    if (isBridgeControlMessage) {
+      const delayMs = bridgeIdleBackoff.delayMs(backoffKey);
+      if (delayMs > 0) await sleep(delayMs);
+    }
 
     const result = await runSsmCommand({
       region,
@@ -214,10 +273,15 @@ const plugin = definePlugin({
       timeoutMs,
     });
 
+    const exitCode = result.exitCode ?? (result.timedOut ? null : 1);
+    if (isBridgeControlMessage) {
+      bridgeIdleBackoff.record(backoffKey, { stdout: result.stdout, exitCode, timedOut: result.timedOut });
+    }
+
     return {
       stdout: result.stdout,
       stderr: result.stderr,
-      exitCode: result.exitCode ?? (result.timedOut ? null : 1),
+      exitCode,
       signal: null,
       timedOut: result.timedOut,
     };

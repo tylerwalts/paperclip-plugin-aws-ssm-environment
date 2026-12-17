@@ -377,6 +377,28 @@ describe("execute", () => {
     );
   });
 
+  it("passes arguments after a -c body to the shell as $0 and positional parameters", async () => {
+    // Paperclip's execution-target Git probe: sh -c <probe> paperclip-git-context managed.
+    // Joining the trailing arguments onto the body ran `paperclip-git-context` as a
+    // command on the instance, which exited 127 and failed every run's setup.
+    mockedRun.mockResolvedValue({ stdout: "", stderr: "", exitCode: 0, timedOut: false });
+    const harness = makeHarness();
+
+    await harness.execute({
+      ...baseParams(),
+      lease: LEASE,
+      command: "sh",
+      args: ["-c", `[ "$1" = host ] && echo 'it'`, "paperclip-git-context", "managed"],
+    });
+
+    expect(mockedRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        command:
+          `cd '/home/ubuntu/paperclip' && sh '-c' '[ "$1" = host ] && echo '"'"'it'"'"'' 'paperclip-git-context' 'managed'`,
+      }),
+    );
+  });
+
   it("uses S3 large-output capture above the timeout threshold when a bucket is set", async () => {
     mockedRun.mockResolvedValue({ stdout: "", stderr: "", exitCode: 0, timedOut: false });
     const harness = makeHarness();
@@ -393,6 +415,121 @@ describe("execute", () => {
     expect(mockedRun).toHaveBeenCalledWith(
       expect.objectContaining({ largeOutput: true, outputS3Bucket: "my-output-bucket" }),
     );
+  });
+
+  it("keeps bridge control messages off the S3 path regardless of the run timeout", async () => {
+    // Control traffic inherits the agent run timeout (hours), so the plain
+    // threshold test would route every queue poll through S3 — ~4 SendCommands
+    // instead of 1, at the bridge's poll cadence, for the whole run. That is
+    // what exhausted the account's Run Command quota and made unrelated SSM
+    // calls fail with "Rate exceeded".
+    mockedRun.mockResolvedValue({ stdout: "", stderr: "", exitCode: 0, timedOut: false });
+    const harness = makeHarness();
+
+    await harness.execute({
+      ...baseParams({ ...BASE_CONFIG, outputS3Bucket: "my-output-bucket" }),
+      lease: LEASE,
+      command: "sh",
+      args: ["-c", "ls /queue/requests"],
+      env: { PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge" },
+      timeoutMs: 4 * 60 * 60 * 1000,
+    });
+
+    expect(mockedRun).toHaveBeenCalledWith(
+      expect.objectContaining({ largeOutput: false, outputS3Bucket: undefined }),
+    );
+    // And its deadline is bounded rather than multi-hour.
+    expect(mockedRun.mock.calls[0][0].timeoutMs).toBe(60_000);
+  });
+
+  describe("bridge idle backoff", () => {
+    // Each test gets its own lease: the backoff state is per lease and lives
+    // for the worker's lifetime, like the real plugin's.
+    let leaseSeq = 0;
+    function freshLease() {
+      leaseSeq += 1;
+      return { ...LEASE, providerLeaseId: `ssm://us-east-1/i-deadbeef/backoff-${leaseSeq}` };
+    }
+    const BRIDGE_ENV = { PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge" };
+
+    async function runPoll(harness: ReturnType<typeof makeHarness>, lease: typeof LEASE, env?: Record<string, string>) {
+      await harness.execute({ ...baseParams(), lease, command: "sh", args: ["-c", "ls /queue"], env });
+    }
+
+    it("slows an idle bridge's polls and resets when one returns output", async () => {
+      vi.useFakeTimers();
+      try {
+        mockedRun.mockResolvedValue({ stdout: "", stderr: "", exitCode: 0, timedOut: false });
+        const harness = makeHarness();
+        const lease = freshLease();
+
+        // First poll: nothing recorded yet, so it runs at once.
+        await runPoll(harness, lease, BRIDGE_ENV);
+        expect(mockedRun).toHaveBeenCalledTimes(1);
+
+        // Second poll waits 100ms after one idle result.
+        const second = runPoll(harness, lease, BRIDGE_ENV);
+        await vi.advanceTimersByTimeAsync(99);
+        expect(mockedRun).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        await second;
+        expect(mockedRun).toHaveBeenCalledTimes(2);
+
+        // A poll that lists a request resets the delay for the next command.
+        mockedRun.mockResolvedValueOnce({ stdout: "req.json\n", stderr: "", exitCode: 0, timedOut: false });
+        const third = runPoll(harness, lease, BRIDGE_ENV);
+        await vi.advanceTimersByTimeAsync(200);
+        await third;
+        expect(mockedRun).toHaveBeenCalledTimes(3);
+        await runPoll(harness, lease, BRIDGE_ENV);
+        expect(mockedRun).toHaveBeenCalledTimes(4);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("never delays a command outside the bridge channel", async () => {
+      vi.useFakeTimers();
+      try {
+        mockedRun.mockResolvedValue({ stdout: "", stderr: "", exitCode: 0, timedOut: false });
+        const harness = makeHarness();
+        const lease = freshLease();
+        for (let i = 0; i < 5; i++) {
+          const poll = runPoll(harness, lease, BRIDGE_ENV);
+          await vi.advanceTimersByTimeAsync(2_000);
+          await poll;
+        }
+        const callsBefore = mockedRun.mock.calls.length;
+
+        // An agent command on the same lease runs at once.
+        await runPoll(harness, lease, { SOME_OTHER_VAR: "x" });
+        expect(mockedRun).toHaveBeenCalledTimes(callsBefore + 1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it("still uses S3 large-output for ordinary long-running agent commands", async () => {
+    // The exemption is scoped to the bridge channel: a real agent command with
+    // the same long timeout must keep the S3 path, or its output is truncated
+    // at SSM's 24KB inline limit.
+    mockedRun.mockResolvedValue({ stdout: "", stderr: "", exitCode: 0, timedOut: false });
+    const harness = makeHarness();
+
+    await harness.execute({
+      ...baseParams({ ...BASE_CONFIG, outputS3Bucket: "my-output-bucket" }),
+      lease: LEASE,
+      command: "claude",
+      args: ["-p", "do things"],
+      env: { SOME_OTHER_VAR: "x" },
+      timeoutMs: 4 * 60 * 60 * 1000,
+    });
+
+    expect(mockedRun).toHaveBeenCalledWith(
+      expect.objectContaining({ largeOutput: true, outputS3Bucket: "my-output-bucket" }),
+    );
+    expect(mockedRun.mock.calls[0][0].timeoutMs).toBe(4 * 60 * 60 * 1000);
   });
 
   it("skips large-output below the threshold or without a bucket", async () => {

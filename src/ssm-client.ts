@@ -56,15 +56,62 @@ export interface SsmSessionHandle {
   terminate(): Promise<void>;
 }
 
+/**
+ * Shared retry policy for every SSM call this driver makes.
+ *
+ * `adaptive` adds a client-side rate limiter on top of the usual exponential
+ * backoff: once SSM starts answering `ThrottlingException`, the SDK slows
+ * itself down instead of re-firing immediately. Without it a caller that
+ * retries in a tight loop converts one throttle into a sustained storm — a
+ * failing bridge on this driver produced ~320 SendCommand attempts a minute
+ * against a terminated instance, which exhausted the account's SendCommand
+ * quota and made every *other* SSM call in the deployment fail with "Rate
+ * exceeded", including the lease acquisition trying to replace it.
+ *
+ * The attempt count is raised from the default 3 for the same reason: SSM's
+ * SendCommand quota refills over seconds, so a few spaced retries ride out a
+ * transient burst that a 3-attempt default would surface as a hard failure.
+ */
+const SSM_RETRY_CONFIG = {
+  retryMode: "adaptive",
+  maxAttempts: 6,
+} as const;
+
 function buildSsmClient(input: { region: string; awsProfile: string | null }): SSMClient {
   if (input.awsProfile && input.awsProfile.trim().length > 0) {
     return new SSMClient({
       region: input.region,
       credentials: fromIni({ profile: input.awsProfile.trim() }),
+      ...SSM_RETRY_CONFIG,
     });
   }
-  return new SSMClient({ region: input.region });
+  return new SSMClient({ region: input.region, ...SSM_RETRY_CONFIG });
 }
+
+/**
+ * Whether the error means this instance will never serve a command again, as
+ * opposed to a transient condition worth retrying.
+ *
+ * A caller that cannot tell the difference keeps retrying against a terminated
+ * or deregistered instance forever. Surfacing it distinctly lets the driver —
+ * and anything reading the message — stop instead of spinning.
+ */
+export function isTerminalSsmInstanceError(error: unknown): boolean {
+  const name = (error as { name?: string } | null)?.name ?? "";
+  if (TERMINAL_SSM_ERROR_NAMES.has(name)) return true;
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /InvalidInstanceId|instance.{0,40}not in a valid state|not connected/i.test(message);
+}
+
+const TERMINAL_SSM_ERROR_NAMES = new Set([
+  "InvalidInstanceId",
+  "InvalidInstanceInformationFilterValue",
+  "TargetNotConnected",
+]);
+
+/** Marker appended to terminal failures so callers can stop retrying on sight. */
+export const SSM_TERMINAL_INSTANCE_HINT =
+  "The instance is gone or no longer reachable by SSM; this will not succeed on retry.";
 
 export async function resolveSsmInstanceByTag(
   input: SsmResolveTagInput,
@@ -257,8 +304,10 @@ export async function runSsmCommand(input: SsmRunCommandInput): Promise<SsmRunCo
   } catch (error) {
     client.destroy();
     const message = error instanceof Error ? error.message : String(error);
+    const terminal = isTerminalSsmInstanceError(error);
     throw new SsmDriverError(
-      `Failed to start SSM command session on ${input.instanceId} in ${input.region}: ${message}`,
+      `Failed to start SSM command session on ${input.instanceId} in ${input.region}: ${message}`
+        + (terminal ? ` ${SSM_TERMINAL_INSTANCE_HINT}` : ""),
     );
   }
 
@@ -452,10 +501,16 @@ async function runSsmCommandLargeOutput(
 }
 
 function buildS3Client(input: { region: string; awsProfile: string | null }): S3Client {
+  // Same retry posture as the SSM client: large-output reads happen once per
+  // command, so a throttle here should back off rather than fail the command.
   if (input.awsProfile && input.awsProfile.trim().length > 0) {
-    return new S3Client({ region: input.region, credentials: fromIni({ profile: input.awsProfile.trim() }) });
+    return new S3Client({
+      region: input.region,
+      credentials: fromIni({ profile: input.awsProfile.trim() }),
+      ...SSM_RETRY_CONFIG,
+    });
   }
-  return new S3Client({ region: input.region });
+  return new S3Client({ region: input.region, ...SSM_RETRY_CONFIG });
 }
 
 /** Ceiling on what GetCommandInvocation returns per stream. */

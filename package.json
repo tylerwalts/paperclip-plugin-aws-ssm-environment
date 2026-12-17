@@ -37,8 +37,8 @@
     "@aws-sdk/credential-provider-ini": "^3.972.0"
   },
   "devDependencies": {
-    "@paperclipai/plugin-sdk": "^2026.722.0",
-    "@paperclipai/shared": "^2026.722.0",
+    "@paperclipai/plugin-sdk": "^2026.1214.0",
+    "@paperclipai/shared": "^2026.1214.0",
     "@types/node": "^24.6.0",
     "aws-sdk-client-mock": "^4.1.0",
     "esbuild": "^0.27.3",

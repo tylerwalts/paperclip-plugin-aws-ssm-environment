@@ -3,49 +3,55 @@
 [![CI](https://github.com/tylerwalts/paperclip-plugin-aws-ssm-environment/actions/workflows/ci.yml/badge.svg)](https://github.com/tylerwalts/paperclip-plugin-aws-ssm-environment/actions/workflows/ci.yml)
 [![Nightly SDK compat](https://github.com/tylerwalts/paperclip-plugin-aws-ssm-environment/actions/workflows/nightly-compat.yml/badge.svg)](https://github.com/tylerwalts/paperclip-plugin-aws-ssm-environment/actions/workflows/nightly-compat.yml)
 
-Run Paperclip agents on a **persistent EC2 or hybrid instance over AWS Systems
-Manager** — no inbound SSH, no open ports, no key management. The plugin
-resolves your instance by EC2 tag and executes agent commands through SSM
-SendCommand (`AWS-RunShellScript`).
+Paperclip sandbox provider that runs agents on a persistent EC2 or SSM hybrid
+instance through AWS Systems Manager. No inbound SSH. No open ports. No SSH
+keys.
 
-Unlike sandbox providers that create and destroy machines, this driver targets
-a long-lived host you own (for example, an AI bastion box inside a private
-VPC). Paperclip never creates, stops, or terminates the instance.
+The plugin resolves the target instance by EC2 tag. It runs each agent command
+through SSM `SendCommand` (`AWS-RunShellScript`). Paperclip does not create,
+stop, or terminate the instance. You own its lifecycle.
 
 ## Why use this
 
-- **Agents run inside your network.** They reach private databases, internal
-  APIs, and VPC-only services the same way any other workload in your account
-  does, which a laptop or third-party cloud sandbox can't.
-- **No SSH, and everything is audited.** Access goes through IAM instead of
-  keys, the security group can be egress-only, and every agent command is an
-  SSM `SendCommand` recorded in CloudTrail.
-- **A persistent host, not a throwaway sandbox.** Toolchains, caches, and
-  workspaces survive between runs, and the target can be an EC2 instance you
-  already have or an on-prem machine registered through SSM hybrid activation.
-- **No Paperclip fork.** It installs as a standard plugin on any self-hosted
-  Paperclip, and nightly CI tracks the SDK's `latest` and `canary` releases.
+- **Network access.** Agents run inside your VPC. They reach private
+  databases, internal APIs, and VPC-only services. A laptop or third-party
+  sandbox cannot.
+- **Access control and audit.** IAM controls access. The security group can be
+  egress-only. CloudTrail records every agent command as an SSM `SendCommand`.
+- **Persistent host.** Toolchains, caches, and workspaces persist between
+  runs. The target can be an existing EC2 instance or an on-prem host
+  registered through SSM hybrid activation.
+- **Standard plugin.** No Paperclip fork is required. Nightly CI tests against
+  the SDK's `latest` and `canary` releases.
 
-## Where this works
+## Compatibility
 
-- ✅ Self-hosted Paperclip instances (installed from a local path)
-- ✅ EC2 instances and SSM hybrid activations (on-prem/other-cloud hosts)
-- ✅ Remote-capable adapters: `claude_local`, `codex_local`, `gemini_local`, `opencode_local`, `pi_local`, `cursor`, `acpx_local`
-- ❌ Cloud-managed Paperclip instances (external plugin installs are blocked by policy)
-- ❌ Windows targets (commands run via `AWS-RunShellScript`/bash)
+| Component | Supported | Notes |
+| --- | --- | --- |
+| Paperclip, self-hosted | Yes | Install from a local path |
+| Paperclip, cloud-managed | No | Policy blocks external plugin installs |
+| Target: EC2 | Yes | |
+| Target: SSM hybrid activation | Yes | On-prem or other-cloud hosts |
+| Target: Windows | No | Commands run through `AWS-RunShellScript` (bash) |
+| Adapters | Yes | `claude_local`, `codex_local`, `gemini_local`, `opencode_local`, `pi_local`, `cursor`, `acpx_local` |
 
 ## Quick start
 
-You need a host for the agents to run on. [`infra/ai-bastion`](infra/ai-bastion)
-defines a minimal one: a single CloudFormation template that creates an
-SSM-only Ubuntu instance, an output bucket, and an IAM policy for the Paperclip
-host. It deploys with only the AWS CLI. If you already have an instance, skip
-to [Setup](#setup).
+The plugin needs a target host. [`infra/ai-bastion`](infra/ai-bastion)
+provides a reference host. It is one CloudFormation template that creates:
 
-### Option A: let your coding agent do it
+- An SSM-only Ubuntu instance
+- An S3 bucket for command output
+- An IAM policy for the Paperclip host
 
-Paste this into Claude Code, or into any agent that can run shell commands
-(Codex, Gemini CLI, and so on), from a directory where it can clone the repo:
+Deployment requires only the AWS CLI. If you already have a target instance,
+go to [Setup](#setup).
+
+### Option A: Agent-assisted setup
+
+Paste this prompt into Claude Code or any agent that can run shell commands
+(Codex, Gemini CLI). Run it from a directory where the agent can clone the
+repo.
 
 ````text
 Set up the paperclip-plugin-aws-ssm-environment plugin for me, including the
@@ -78,45 +84,62 @@ If any step fails, stop, show me the error, and propose a fix. Don't work
 around it silently.
 ````
 
-### Option B: do it yourself
+### Option B: Manual setup
 
-```bash
-git clone https://github.com/tylerwalts/paperclip-plugin-aws-ssm-environment
-cd paperclip-plugin-aws-ssm-environment
-export AWS_PROFILE=my-profile AWS_REGION=us-east-1
+1. Deploy the reference host:
 
-./infra/ai-bastion/bastion.sh deploy
-```
+   ```bash
+   git clone https://github.com/tylerwalts/paperclip-plugin-aws-ssm-environment
+   cd paperclip-plugin-aws-ssm-environment
+   export AWS_PROFILE=my-profile AWS_REGION=us-east-1
+   ./infra/ai-bastion/bastion.sh deploy
+   ```
 
-`deploy` waits for the instance to finish bootstrapping, then prints the values
-for the Paperclip environment form and the policy ARN to attach to the
-Paperclip host's credentials. After that, continue with
-[step 2](#2-prepare-the-paperclip-host) below. Step 1 is already done, and the
-stack's `PaperclipHostPolicy` replaces the hand-written policy there.
+   `deploy` waits for instance bootstrap to complete. It then prints:
+   - The values for the Paperclip environment form.
+   - `PaperclipHostPolicyArn`, the policy to attach to the Paperclip host's
+     credentials.
+
+2. Attach `PaperclipHostPolicyArn` to the IAM user or role that the Paperclip
+   host uses.
+3. Go to [Setup](#setup), step 2. Skip step 1. Skip the IAM policy in step 2;
+   the stack's policy replaces it.
+
+To print the form values again, run `./infra/ai-bastion/bastion.sh config`.
 
 ## Setup
 
 ### 1. Prepare the target instance
 
-Skip this step if you deployed `infra/ai-bastion`. Otherwise, the instance needs the following:
+Skip this step if you deployed `infra/ai-bastion`.
 
-- The instance runs the SSM agent and is **Online** in Systems Manager.
-- Its instance profile includes `AmazonSSMManagedInstanceCore`.
-- It carries a tag that uniquely identifies it, e.g. `PaperclipAgent=ai-bastion`.
-- The agent CLIs your adapters need (e.g. `claude`) are installed for the
-  target user, and the workspace path (e.g. `/home/ubuntu/paperclip`) exists or
-  is creatable.
-- (Recommended) For full output on long commands, grant the instance role
-  `s3:PutObject` on an output bucket — see *Large command output* below.
+Requirements:
+
+- [ ] The SSM agent is running. The instance shows **Online** in Systems
+      Manager Fleet Manager.
+- [ ] The instance profile includes the `AmazonSSMManagedInstanceCore` managed
+      policy.
+- [ ] The instance has a tag that matches only this instance. Example:
+      `PaperclipAgent=ai-bastion`.
+- [ ] The agent CLIs for your adapters (for example `claude`) are installed
+      for the target user.
+- [ ] The workspace path (for example `/home/ubuntu/paperclip`) exists, or the
+      target user can create it.
+- [ ] Recommended: the instance role has `s3:PutObject` on the output bucket.
+      See [Large command output](#large-command-output).
 
 ### 2. Prepare the Paperclip host
 
-- AWS credentials for the daemon user (default chain or a named profile in
-  `~/.aws/credentials`) with the permissions below.
-- The [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)
-  (`session-manager-plugin`) on `PATH`.
+Requirements:
 
-Create an IAM policy for the Paperclip host credentials:
+- [ ] AWS credentials for the user that runs the Paperclip daemon. Use the
+      default credential chain or a named profile in `~/.aws/credentials`.
+      See [Credential errors](#troubleshooting) before you use environment
+      variables.
+- [ ] The [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)
+      (`session-manager-plugin`) is on the daemon's `PATH`.
+
+Attach this IAM policy to the Paperclip host's credentials:
 
 ```json
 {
@@ -137,15 +160,25 @@ Create an IAM policy for the Paperclip host credentials:
       "Effect": "Allow",
       "Action": "s3:GetObject",
       "Resource": "arn:aws:s3:::YOUR-OUTPUT-BUCKET/ssm-output/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::YOUR-OUTPUT-BUCKET"
     }
   ]
 }
 ```
 
-Replace `YOUR-OUTPUT-BUCKET` with the bucket name configured in
-`outputS3Bucket`. If not using S3 output capture, omit the second statement.
+- Replace `YOUR-OUTPUT-BUCKET` with the `outputS3Bucket` value.
+- If you do not use S3 output capture, remove the two S3 statements.
+- `s3:ListBucket` makes a missing object return 404 instead of 403. Without
+  it, the plugin cannot tell a missing object from a permissions error.
 
 ### 3. Install the plugin
+
+Run on the Paperclip host. If you already cloned the repo in Option B, skip
+the first two lines.
 
 ```bash
 git clone https://github.com/tylerwalts/paperclip-plugin-aws-ssm-environment
@@ -156,58 +189,84 @@ paperclipai plugin install "$PWD"
 
 ### 4. Create the environment
 
-In **Company → Environments → New**, pick the **AWS SSM (Session Manager)**
-provider and fill in the form:
+1. Go to **Company → Environments → New**.
+2. Select the **AWS SSM (Session Manager)** provider.
+3. Complete the form:
 
-| Field | Required | Meaning |
-| --- | --- | --- |
-| `region` | ✅ | Region the instance is registered in, e.g. `us-east-1` |
-| `tagKey` / `tagValue` | ✅ | Tag that resolves to exactly one Online instance |
-| `remoteWorkspacePath` | ✅ | Directory on the instance for agent workspaces |
-| `awsProfile` | — | Named profile on the Paperclip host; empty = default chain |
-| `outputS3Bucket` | — | Bucket for large-output capture (advanced) |
-| `largeOutputTimeoutThresholdMs` | — | Commands with a longer timeout use S3 capture; default 300000 (advanced) |
-| `reuseLease` | — | Reuse leases across runs; default true (advanced) |
+   | Field | Required | Description |
+   | --- | --- | --- |
+   | `region` | Yes | Region where the instance is registered. Example: `us-east-1`. |
+   | `tagKey` / `tagValue` | Yes | Tag that matches exactly one Online instance. |
+   | `remoteWorkspacePath` | Yes | Directory on the instance for agent workspaces. |
+   | `awsProfile` | No | Named profile on the Paperclip host. Empty: default credential chain. |
+   | `outputS3Bucket` | No | Bucket for large-output capture. Advanced. |
+   | `largeOutputTimeoutThresholdMs` | No | Commands with a longer timeout use S3 capture. Default: `300000`. Advanced. |
+   | `reuseLease` | No | Reuse leases across runs. Default: `true`. Advanced. |
 
-Click **Test connection** — the probe verifies the Session Manager plugin,
-resolves the instance by tag, and checks the workspace path end-to-end.
+4. Click **Test connection**. The probe:
+   - Verifies that `session-manager-plugin` is installed.
+   - Resolves the instance by tag.
+   - Creates and verifies the workspace path on the instance.
 
 ## Large command output
 
-SSM's `GetCommandInvocation` truncates stdout/stderr at **24 KB**. When
-`outputS3Bucket` is set, any command whose timeout exceeds
-`largeOutputTimeoutThresholdMs` writes its full output to
-`s3://<bucket>/ssm-output/…` and the plugin reads it back from S3. Without a
-bucket, long agent runs risk truncated output. The instance role needs
-`s3:PutObject` and the Paperclip host needs `s3:GetObject` on that prefix.
+SSM `GetCommandInvocation` returns a maximum of **24 KB** per stream (stdout
+and stderr). Output beyond 24 KB is lost unless S3 capture is configured.
+
+S3 capture operates as follows:
+
+- Trigger: `outputS3Bucket` is set, and the command timeout is greater than
+  `largeOutputTimeoutThresholdMs`.
+- The instance writes full output to `s3://<bucket>/ssm-output/…`.
+- The plugin reads the output back from S3.
+
+Required permissions:
+
+| Principal | Actions | Resource |
+| --- | --- | --- |
+| Instance role | `s3:PutObject` | `<bucket>/ssm-output/*` |
+| Paperclip host | `s3:GetObject` | `<bucket>/ssm-output/*` |
+| Paperclip host | `s3:ListBucket` | `<bucket>` |
 
 ## Troubleshooting
 
-- **"session-manager-plugin is not installed"** — install it on the *Paperclip
-  host* (not the target) and ensure it's on the daemon's `PATH`.
-- **"No online SSM-managed instance matches tag …"** — check the tag, the
-  region, and that the instance shows *Online* under Fleet Manager.
-- **"Multiple SSM-managed instances match tag …"** — narrow `tagValue` to a
-  single host.
-- **Credential errors from the worker** — plugin workers run with a stripped
-  environment. Credentials resolve from the daemon user's home directory
-  (`~/.aws`); `AWS_*` environment variables set for the server process are not
-  visible to the worker. Prefer a named `awsProfile`. On ECS/Fargate this
-  matters most: the task role is reachable only through
-  `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, which the worker never sees. Have
-  the container's entrypoint write a profile whose `credential_process` fetches
-  `http://169.254.170.2<relative URI>` (the URI baked in at boot, and absolute
-  paths, since the worker has no `PATH`), then set `awsProfile` to it. EC2 hosts
-  need nothing: the default chain reaches the instance profile through IMDS.
-- **Output cut off at 24 KB** — configure `outputS3Bucket`.
+| Symptom | Cause | Action |
+| --- | --- | --- |
+| `session-manager-plugin is not installed or not on PATH` | The plugin is missing on the Paperclip host. | Install it on the Paperclip host, not the target. Confirm it is on the daemon's `PATH`. |
+| `No online SSM-managed instance matches tag …` | Wrong tag or region, or the instance is offline. | Check the tag and region. Confirm the instance shows **Online** in Fleet Manager. |
+| `Multiple SSM-managed instances match tag …` | The tag matches more than one instance. | Change `tagValue` so it matches one instance. |
+| Output stops at 24 KB | S3 capture is not configured. | Set `outputS3Bucket`. See [Large command output](#large-command-output). |
+| Credential errors from the worker | The worker cannot see the daemon's credentials. | See below. |
 
-## Keeping up with Paperclip core
+**Credential errors.** Plugin workers run with a stripped environment:
 
-Paperclip's plugin SDK evolves quickly. A nightly workflow re-runs the full
+- Credentials resolve from the daemon user's home directory (`~/.aws`).
+- `AWS_*` environment variables set on the server process are not visible to
+  the worker.
+- Use a named `awsProfile`.
+
+Platform notes:
+
+- **EC2:** No action required. The default chain reaches the instance profile
+  through IMDS.
+- **ECS/Fargate:** The task role is reachable only through
+  `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`. The worker does not see this
+  variable. To fix:
+  1. In the container entrypoint, write an AWS profile with a
+     `credential_process` that fetches `http://169.254.170.2<relative URI>`.
+     Write the URI value into the profile at boot. Use absolute paths; the
+     worker has no `PATH`.
+  2. Set `awsProfile` to that profile name.
+
+## SDK compatibility
+
+The Paperclip plugin SDK changes often. A nightly workflow runs the full
 verify gate against the `latest` and `canary` dist-tags of
-`@paperclipai/plugin-sdk` and files a `compat`-labeled issue when either
-breaks. Red nightly ≠ broken plugin: your installed copy keeps working against
-the SDK version it was built with. See
+`@paperclipai/plugin-sdk`. On failure, it opens an issue with the `compat`
+label.
+
+A failed nightly run does not break installed copies. An installed plugin
+continues to work with the SDK version it was built against. See
 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 ## Development
@@ -219,14 +278,14 @@ npm test           # vitest (SDK environment harness + AWS client mocks)
 npm run verify     # typecheck + test + build + manifest contract check
 ```
 
-The driver declares `kind: "sandbox_provider"` deliberately — it is the only
-plugin driver kind with UI discovery and agent run-execution wiring in the
-host today. Design details and the original core-feature migration are
-documented in [MIGRATION_PLAN.md](MIGRATION_PLAN.md).
+The driver declares `kind: "sandbox_provider"`. This is intentional: it is the
+only plugin driver kind with UI discovery and run-execution wiring in the host.
+[MIGRATION_PLAN.md](MIGRATION_PLAN.md) documents the design and the original
+core-feature migration.
 
 ## Contributing
 
-Issues and PRs welcome.
+Issues and pull requests are welcome.
 
 ## License
 

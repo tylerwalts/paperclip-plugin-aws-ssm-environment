@@ -6,8 +6,8 @@ plugin living in this repository. End state: the fork's SSM diff against
 upstream shrinks to zero, and the SSM connection method installs onto any
 self-hosted Paperclip instance with `paperclipai plugin install <this dir>`.
 
-All `file:line` references below are into the Paperclip checkout at
-`/Users/tylerwalters/code/claritas/paperclip` as of merge commit `548e2879`.
+All `file:line` references below are into a separate Paperclip checkout
+as of merge commit `548e2879`.
 
 ---
 
@@ -245,7 +245,7 @@ runSsmCommandWithStdin, assertSsmCliAvailable) with one change: every
 
 ### Phase 2 — Install & probe on the real instance (½–1 day)
 1. On the self-hosted Paperclip host:
-   `paperclipai plugin install /Users/tylerwalters/code/claritas/paperclip-plugin-aws-ssm-environment`.
+   `paperclipai plugin install /path/to/paperclip-plugin-aws-ssm-environment`.
 2. Confirm the driver appears under sandbox providers in
    `GET /companies/:id/environments/capabilities` and in the New Environment
    UI with the schema-generated form.

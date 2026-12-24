@@ -12,6 +12,8 @@ import {
 } from "@aws-sdk/client-ssm";
 import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
 import { fromIni } from "@aws-sdk/credential-provider-ini";
+import { fromTemporaryCredentials } from "@aws-sdk/credential-providers";
+import type { AwsCredentialIdentityProvider } from "@aws-sdk/types";
 
 const execFileP = promisify(execFile);
 
@@ -37,6 +39,7 @@ function subprocessEnv(): NodeJS.ProcessEnv {
 export interface SsmResolveTagInput {
   region: string;
   awsProfile: string | null;
+  assumeRoleArn?: string | null;
   tagKey: string;
   tagValue: string;
 }
@@ -77,15 +80,51 @@ const SSM_RETRY_CONFIG = {
   maxAttempts: 6,
 } as const;
 
-function buildSsmClient(input: { region: string; awsProfile: string | null }): SSMClient {
-  if (input.awsProfile && input.awsProfile.trim().length > 0) {
-    return new SSMClient({
-      region: input.region,
-      credentials: fromIni({ profile: input.awsProfile.trim() }),
-      ...SSM_RETRY_CONFIG,
-    });
+/** How the driver authenticates: a named profile, optionally used to assume a role. */
+export interface SsmAuthInput {
+  region: string;
+  awsProfile: string | null;
+  /**
+   * Role to assume before every AWS call, with `awsProfile` (or the default
+   * chain) as the source credentials. This is how one Paperclip host reaches
+   * instances in other accounts.
+   */
+  assumeRoleArn?: string | null;
+}
+
+// Clients are built per command, so the providers are cached: an assumed
+// role's provider then reuses its session until shortly before it expires
+// instead of calling STS for every SendCommand.
+const credentialProviders = new Map<string, AwsCredentialIdentityProvider>();
+
+/** Test hook: forget cached credential providers. */
+export function resetCredentialProviderCache(): void {
+  credentialProviders.clear();
+}
+
+export function credentialsFor(input: SsmAuthInput): AwsCredentialIdentityProvider | undefined {
+  const profile = input.awsProfile?.trim() || null;
+  const roleArn = input.assumeRoleArn?.trim() || null;
+  if (!profile && !roleArn) return undefined;
+  const key = `${input.region}|${profile ?? ""}|${roleArn ?? ""}`;
+  let provider = credentialProviders.get(key);
+  if (!provider) {
+    const source = profile ? fromIni({ profile }) : undefined;
+    provider = roleArn
+      ? fromTemporaryCredentials({
+          params: { RoleArn: roleArn, RoleSessionName: "paperclip-ssm-environment", DurationSeconds: 3600 },
+          ...(source ? { masterCredentials: source } : {}),
+          clientConfig: { region: input.region },
+        })
+      : source!;
+    credentialProviders.set(key, provider);
   }
-  return new SSMClient({ region: input.region, ...SSM_RETRY_CONFIG });
+  return provider;
+}
+
+function buildSsmClient(input: SsmAuthInput): SSMClient {
+  const credentials = credentialsFor(input);
+  return new SSMClient({ region: input.region, ...(credentials ? { credentials } : {}), ...SSM_RETRY_CONFIG });
 }
 
 /**
@@ -169,6 +208,7 @@ export async function resolveSsmInstanceByTag(
 export interface SsmStartSessionInput {
   region: string;
   awsProfile: string | null;
+  assumeRoleArn?: string | null;
   instanceId: string;
   command?: string[];
 }
@@ -204,19 +244,30 @@ export async function startSsmSession(input: SsmStartSessionInput): Promise<SsmS
   const endpoint = `https://ssm.${input.region}.amazonaws.com`;
   const requestParams = JSON.stringify({ Target: input.instanceId });
 
+  // With an assumed role, the plugin subprocess gets that role's credentials
+  // through the environment: a profile name would point it at the source
+  // account, where the session does not exist.
+  const assumed = input.assumeRoleArn?.trim() ? await credentialsFor(input)?.() : undefined;
   const child = spawn(
     "session-manager-plugin",
     [
       JSON.stringify(sessionResponse),
       input.region,
       "StartSession",
-      input.awsProfile ?? "",
+      assumed ? "" : input.awsProfile ?? "",
       requestParams,
       endpoint,
     ],
     {
       stdio: ["pipe", "pipe", "pipe"],
-      env: subprocessEnv(),
+      env: assumed
+        ? {
+            ...subprocessEnv(),
+            AWS_ACCESS_KEY_ID: assumed.accessKeyId,
+            AWS_SECRET_ACCESS_KEY: assumed.secretAccessKey,
+            ...(assumed.sessionToken ? { AWS_SESSION_TOKEN: assumed.sessionToken } : {}),
+          }
+        : subprocessEnv(),
     },
   );
 
@@ -229,7 +280,7 @@ export async function startSsmSession(input: SsmStartSessionInput): Promise<SsmS
     instanceId: input.instanceId,
     async terminate() {
       child.kill("SIGTERM");
-      const terminateClient = buildSsmClient({ region: input.region, awsProfile: input.awsProfile });
+      const terminateClient = buildSsmClient(input);
       try {
         await terminateClient.send(
           new TerminateSessionCommand({ SessionId: sessionId }),
@@ -246,6 +297,7 @@ export async function startSsmSession(input: SsmStartSessionInput): Promise<SsmS
 export interface SsmRunCommandInput {
   region: string;
   awsProfile: string | null;
+  assumeRoleArn?: string | null;
   instanceId: string;
   command: string;
   stdin?: string;
@@ -500,17 +552,11 @@ async function runSsmCommandLargeOutput(
   return { stdout, stderr, exitCode, timedOut: false };
 }
 
-function buildS3Client(input: { region: string; awsProfile: string | null }): S3Client {
+function buildS3Client(input: SsmAuthInput): S3Client {
   // Same retry posture as the SSM client: large-output reads happen once per
   // command, so a throttle here should back off rather than fail the command.
-  if (input.awsProfile && input.awsProfile.trim().length > 0) {
-    return new S3Client({
-      region: input.region,
-      credentials: fromIni({ profile: input.awsProfile.trim() }),
-      ...SSM_RETRY_CONFIG,
-    });
-  }
-  return new S3Client({ region: input.region, ...SSM_RETRY_CONFIG });
+  const credentials = credentialsFor(input);
+  return new S3Client({ region: input.region, ...(credentials ? { credentials } : {}), ...SSM_RETRY_CONFIG });
 }
 
 /** Ceiling on what GetCommandInvocation returns per stream. */
@@ -591,6 +637,7 @@ async function runSsmCommandWithStdin(
     const chunkResult = await runSsmCommand({
       region: input.region,
       awsProfile: input.awsProfile,
+      assumeRoleArn: input.assumeRoleArn,
       instanceId: input.instanceId,
       command: appendCmd,
       timeoutMs,
@@ -599,6 +646,7 @@ async function runSsmCommandWithStdin(
       await runSsmCommand({
         region: input.region,
         awsProfile: input.awsProfile,
+        assumeRoleArn: input.assumeRoleArn,
         instanceId: input.instanceId,
         command: `rm -f '${tmpFile}' '${tmpFile}.b64'`,
         timeoutMs: 30_000,
@@ -610,6 +658,7 @@ async function runSsmCommandWithStdin(
   const decodeResult = await runSsmCommand({
     region: input.region,
     awsProfile: input.awsProfile,
+    assumeRoleArn: input.assumeRoleArn,
     instanceId: input.instanceId,
     command: `base64 -d < '${tmpFile}.b64' > '${tmpFile}' && rm -f '${tmpFile}.b64'`,
     timeoutMs,
@@ -618,6 +667,7 @@ async function runSsmCommandWithStdin(
     await runSsmCommand({
       region: input.region,
       awsProfile: input.awsProfile,
+      assumeRoleArn: input.assumeRoleArn,
       instanceId: input.instanceId,
       command: `rm -f '${tmpFile}' '${tmpFile}.b64'`,
       timeoutMs: 30_000,
@@ -631,6 +681,7 @@ async function runSsmCommandWithStdin(
   const result = await runSsmCommand({
     region: input.region,
     awsProfile: input.awsProfile,
+    assumeRoleArn: input.assumeRoleArn,
     instanceId: input.instanceId,
     command: `(${input.command}) < '${tmpFile}'; __exit=$?; rm -f '${tmpFile}'; exit $__exit`,
     timeoutMs,

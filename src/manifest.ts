@@ -40,6 +40,12 @@ const manifest: PaperclipPluginManifestV1 = {
             description:
               "Named profile from the Paperclip host's AWS credentials file. Leave empty to use the default credential chain.",
           },
+          assumeRoleArn: {
+            type: "string",
+            title: "Role to assume",
+            description:
+              "Optional IAM role ARN, usually in another account. Every AWS call assumes it first, using the AWS profile (or the default chain) as the source credentials.",
+          },
           tagKey: {
             type: "string",
             title: "EC2 tag key",

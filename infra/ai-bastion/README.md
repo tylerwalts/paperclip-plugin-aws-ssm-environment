@@ -53,6 +53,24 @@ To change anything, pass template parameters as `Key=Value`:
 STACK_NAME=ai-bastion-2 ./bastion.sh deploy TagValue=ai-bastion-2   # a second bastion
 ```
 
+### Extending it without forking
+
+Three optional parameters let a site add what it needs while still deploying
+this template unchanged:
+
+| Parameter | Effect |
+| --- | --- |
+| `ExtraManagedPolicyArns` | Comma-separated managed policy ARNs added to the instance role. Agents run as root and get all of it. |
+| `BootstrapExtensionUrl` | An `s3://` or `https://` script run as root after the base bootstrap, with `WORKSPACE_PATH` and `AWS_REGION` set. For `s3://` the AWS CLI is installed first, and the instance role must be able to read the object (for example through `ExtraManagedPolicyArns`). |
+| `OperatorPrincipalArn` | Creates a role that principal may assume, carrying the Paperclip host policy. Use it when Paperclip runs in another account: the plugin's `assumeRoleArn` is the `OperatorRoleArn` output. |
+
+```bash
+STACK_NAME=ai-bastion-team ./bastion.sh deploy TagValue=ai-bastion-team \
+  ExtraManagedPolicyArns=arn:aws:iam::aws:policy/ReadOnlyAccess \
+  BootstrapExtensionUrl=s3://my-assets/bastion/bootstrap.sh \
+  OperatorPrincipalArn=arn:aws:iam::111122223333:role/paperclip-task-role
+```
+
 Re-running `deploy` updates the stack in place and keeps parameters you don't
 pass. The AMI is resolved once, on first deploy, so updates don't replace the
 instance. User data runs only on first boot, so changes to `NpmPackages` or

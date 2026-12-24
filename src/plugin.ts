@@ -33,6 +33,7 @@ async function resolveInstanceAndWorkspace(config: SsmDriverConfig): Promise<{
   const resolved = await resolveSsmInstanceByTag({
     region: config.region,
     awsProfile: config.awsProfile,
+    assumeRoleArn: config.assumeRoleArn,
     tagKey: config.tagKey,
     tagValue: config.tagValue,
   });
@@ -41,6 +42,7 @@ async function resolveInstanceAndWorkspace(config: SsmDriverConfig): Promise<{
   const result = await runSsmCommand({
     region: config.region,
     awsProfile: config.awsProfile,
+    assumeRoleArn: config.assumeRoleArn,
     instanceId: resolved.instanceId,
     command: `mkdir -p ${remoteWorkspacePath} && cd ${remoteWorkspacePath} && pwd`,
     timeoutMs: 15_000,
@@ -144,6 +146,7 @@ const plugin = definePlugin({
       metadata: {
         region: config.region,
         awsProfile: config.awsProfile,
+        assumeRoleArn: config.assumeRoleArn,
         instanceId: resolved.instanceId,
         tagKey: config.tagKey,
         tagValue: config.tagValue,
@@ -171,6 +174,7 @@ const plugin = definePlugin({
         ...(params.leaseMetadata ?? {}),
         region: config.region,
         awsProfile: config.awsProfile,
+        assumeRoleArn: config.assumeRoleArn,
         instanceId: resolved.instanceId,
         remoteCwd: resolved.remoteCwd,
         resumedAt: new Date().toISOString(),
@@ -201,6 +205,7 @@ const plugin = definePlugin({
     }
     const region = leaseString(params.lease.metadata, "region") ?? config.region;
     const awsProfile = leaseString(params.lease.metadata, "awsProfile") ?? config.awsProfile;
+    const assumeRoleArn = leaseString(params.lease.metadata, "assumeRoleArn") ?? config.assumeRoleArn;
 
     const cwd = params.cwd ?? leaseString(params.lease.metadata, "remoteCwd") ?? "/tmp";
     const envPrefix = params.env
@@ -265,6 +270,7 @@ const plugin = definePlugin({
     const result = await runSsmCommand({
       region,
       awsProfile,
+      assumeRoleArn,
       instanceId,
       command: fullCommand,
       stdin: params.stdin,

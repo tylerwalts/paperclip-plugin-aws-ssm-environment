@@ -206,6 +206,7 @@ paperclipai plugin install "$PWD"
    | `tagKey` / `tagValue` | Yes | Tag that matches exactly one Online instance. |
    | `remoteWorkspacePath` | Yes | Directory on the instance for agent workspaces. |
    | `awsProfile` | No | Named profile on the Paperclip host. Empty: default credential chain. |
+   | `assumeRoleArn` | No | IAM role to assume for every AWS call, usually in another account. `awsProfile` (or the default chain) supplies the source credentials. See [Cross-account hosts](#cross-account-hosts). |
    | `outputS3Bucket` | No | Bucket for large-output capture. Advanced. |
    | `largeOutputTimeoutThresholdMs` | No | Commands with a longer timeout use S3 capture. Default: `300000`. Advanced. |
    | `reuseLease` | No | Reuse leases across runs. Default: `true`. Advanced. |
@@ -214,6 +215,17 @@ paperclipai plugin install "$PWD"
    - Verifies that `session-manager-plugin` is installed.
    - Resolves the instance by tag.
    - Creates and verifies the workspace path on the instance.
+
+## Cross-account hosts
+
+A Paperclip host in one account can drive a bastion in another. Set
+`assumeRoleArn` to a role in the bastion's account that trusts the Paperclip
+host's credentials and carries the host policy from [Setup](#setup).
+
+The reference bastion creates that role when you deploy it with
+`OperatorPrincipalArn` set to the Paperclip host's role ARN.
+`bastion.sh config` then prints the `assumeRoleArn` value. The Paperclip host
+needs only `sts:AssumeRole` on it.
 
 ## Large command output
 

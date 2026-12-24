@@ -53,9 +53,36 @@ Parameters:
       bedrock: grant the instance role Bedrock invoke and point Claude Code at
       Bedrock (no API key on the box). none: bring your own auth, e.g. set
       ANTHROPIC_API_KEY in the Paperclip agent's environment.
+  ExtraManagedPolicyArns:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional comma-separated managed policy ARNs added to the instance role,
+      for what your agents need to do in this account, e.g.
+      "arn:aws:iam::aws:policy/ReadOnlyAccess". Agents run as root and get
+      everything the role grants.
+  BootstrapExtensionUrl:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^(s3|https)://.+"
+    Description: >-
+      Optional script (s3:// or https://) run as root after the base bootstrap,
+      for site-specific tooling. It is fetched at first boot, so the instance
+      role must be able to read an s3:// object. It sees WORKSPACE_PATH and
+      AWS_REGION in its environment.
+  OperatorPrincipalArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional IAM principal ARN (a role or account root) allowed to assume an
+      operator role that carries the Paperclip host policy. Set it when the
+      Paperclip host runs in another account; the plugin's assumeRoleArn is
+      then the OperatorRoleArn output.
 
 Conditions:
   UseBedrock: !Equals [!Ref ClaudeAuth, bedrock]
+  HasExtraPolicies: !Not [!Equals [!Ref ExtraManagedPolicyArns, ""]]
+  HasOperator: !Not [!Equals [!Ref OperatorPrincipalArn, ""]]
 
 Resources:
   # No ingress rules: SSM is outbound-only from the instance.
@@ -96,8 +123,12 @@ Resources:
           - Effect: Allow
             Principal: { Service: ec2.amazonaws.com }
             Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      ManagedPolicyArns: !If
+        - HasExtraPolicies
+        - !Split
+          - ","
+          - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore,${ExtraManagedPolicyArns}"
+        - - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
       Policies:
         - PolicyName: ssm-command-output
           PolicyDocument:
@@ -188,6 +219,21 @@ Resources:
           EOF
           fi
 
+          # Site-specific tooling, layered on the base without forking this template.
+          url="${BootstrapExtensionUrl}"
+          if [ -n "$url" ]; then
+            case "$url" in
+              s3://*)
+                if ! command -v aws >/dev/null; then
+                  curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o /tmp/awscliv2.zip
+                  unzip -q /tmp/awscliv2.zip -d /tmp && /tmp/aws/install && rm -rf /tmp/aws /tmp/awscliv2.zip
+                fi
+                aws s3 cp --region "${AWS::Region}" "$url" /tmp/bootstrap-extension.sh ;;
+              *) curl -fsSL "$url" -o /tmp/bootstrap-extension.sh ;;
+            esac
+            WORKSPACE_PATH="${WorkspacePath}" AWS_REGION="${AWS::Region}" bash /tmp/bootstrap-extension.sh
+          fi
+
   # Attach this to the IAM user or role whose credentials the Paperclip host
   # uses. bastion.sh prints the exact command after deploy.
   PaperclipHostPolicy:
@@ -222,6 +268,20 @@ Resources:
             Action: s3:ListBucket
             Resource: !GetAtt OutputBucket.Arn
 
+  # Lets a Paperclip host in another account drive this bastion: the plugin's
+  # assumeRoleArn names this role, and it carries the same policy.
+  OperatorRole:
+    Type: AWS::IAM::Role
+    Condition: HasOperator
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Ref OperatorPrincipalArn }
+            Action: sts:AssumeRole
+      ManagedPolicyArns: [!Ref PaperclipHostPolicy]
+
 Outputs:
   Region:
     Value: !Ref AWS::Region
@@ -237,3 +297,6 @@ Outputs:
     Value: !Ref Instance
   PaperclipHostPolicyArn:
     Value: !Ref PaperclipHostPolicy
+  OperatorRoleArn:
+    Condition: HasOperator
+    Value: !GetAtt OperatorRole.Arn

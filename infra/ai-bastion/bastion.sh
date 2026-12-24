@@ -119,9 +119,10 @@ cmd_status() {
 }
 
 cmd_config() {
-  local region tag_key tag_value workspace bucket policy
+  local region tag_key tag_value workspace bucket policy operator
   region="$(output Region)"; tag_key="$(output TagKey)"; tag_value="$(output TagValue)"
   workspace="$(output RemoteWorkspacePath)"; bucket="$(output OutputS3Bucket)"; policy="$(output PaperclipHostPolicyArn)"
+  operator="$(output OperatorRoleArn)"
   cat <<EOF
 
 Paperclip environment settings (Company -> Environments -> New -> AWS SSM):
@@ -130,6 +131,17 @@ Paperclip environment settings (Company -> Environments -> New -> AWS SSM):
   tagValue             $tag_value
   remoteWorkspacePath  $workspace
   outputS3Bucket       $bucket   (advanced)
+EOF
+  if [ -n "$operator" ] && [ "$operator" != None ]; then
+    cat <<EOF
+  assumeRoleArn        $operator
+
+The Paperclip host assumes that role, so its credentials need sts:AssumeRole
+on it and nothing attached in this account.
+EOF
+    return
+  fi
+  cat <<EOF
 
 Grant the Paperclip host's AWS credentials access by attaching:
   $policy

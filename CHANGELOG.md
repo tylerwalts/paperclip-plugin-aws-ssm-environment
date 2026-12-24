@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- `assumeRoleArn` (optional): every AWS call first assumes this role, with
+  `awsProfile` or the default chain as the source credentials. One Paperclip
+  host can then drive bastions in other accounts. Credentials are cached per
+  region, profile and role, so STS is not called per command.
+- `infra/ai-bastion`: optional `ExtraManagedPolicyArns`,
+  `BootstrapExtensionUrl` and `OperatorPrincipalArn` parameters. They add
+  policies to the instance role, run a site-specific script after the base
+  bootstrap, and create a cross-account operator role. All default to empty,
+  so existing stacks are unchanged. `bastion.sh config` prints `assumeRoleArn`
+  when the stack has an operator role.
+
 ## 0.1.0 (unreleased)
 
 - Initial release: AWS SSM environment driver as a Paperclip plugin

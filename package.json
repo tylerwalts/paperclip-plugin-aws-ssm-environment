@@ -34,7 +34,8 @@
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1075.0",
     "@aws-sdk/client-ssm": "^3.1075.0",
-    "@aws-sdk/credential-provider-ini": "^3.972.0"
+    "@aws-sdk/credential-provider-ini": "^3.972.0",
+    "@aws-sdk/credential-providers": "^3.1197.0"
   },
   "devDependencies": {
     "@paperclipai/plugin-sdk": "^2026.1214.0",

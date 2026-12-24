@@ -18,6 +18,19 @@ const ssmDriverConfigSchema = z
       .transform((value) => (value.length > 0 ? value : null))
       .nullish()
       .transform((value) => value ?? null),
+    // Optional role to assume for every AWS call, so a Paperclip host in one
+    // account can drive instances in another. `awsProfile` (or the default
+    // chain) supplies the source credentials.
+    assumeRoleArn: z
+      .string()
+      .trim()
+      .refine(
+        (value) => value.length === 0 || /^arn:aws[a-z-]*:iam::\d{12}:role\/[\w+=,.@\/-]+$/.test(value),
+        "assumeRoleArn must be an IAM role ARN (arn:aws:iam::<account>:role/<name>)",
+      )
+      .transform((value) => (value.length > 0 ? value : null))
+      .nullish()
+      .transform((value) => value ?? null),
     tagKey: z.string().trim().min(1, "tagKey is required"),
     tagValue: z.string().trim().min(1, "tagValue is required"),
     remoteWorkspacePath: z.string().trim().min(1, "remoteWorkspacePath is required"),

@@ -13,6 +13,8 @@ import {
   isTerminalSsmInstanceError,
   resolveSsmInstanceByTag,
   runSsmCommand,
+  ssmPollDelayMs,
+  SSM_POLL_DELAYS_MS,
 } from "../ssm-client.js";
 
 const ssmMock = mockClient(SSMClient);
@@ -196,6 +198,38 @@ describe("ssm-client helpers", () => {
 
       expect(result.exitCode).toBeNull();
       expect(result.timedOut).toBe(true);
+    });
+  });
+
+  describe("result polling", () => {
+    it("polls quickly at first, then backs off to the cap", () => {
+      const delays = Array.from({ length: 9 }, (_, i) => ssmPollDelayMs(i, 1000));
+      expect(delays).toEqual([100, 150, 250, 400, 600, 1000, 1000, 1000, 1000]);
+      expect(ssmPollDelayMs(SSM_POLL_DELAYS_MS.length + 5, 3000)).toBe(3000);
+      expect(ssmPollDelayMs(5, 500)).toBe(500);
+    });
+
+    it("returns a quick command's result after the first short poll, not seconds later", async () => {
+      ssmMock.on(SendCommandCommand).resolves({ Command: { CommandId: "cmd-fast" } });
+      ssmMock.on(GetCommandInvocationCommand).resolves({ Status: "Success", StandardOutputContent: "", ResponseCode: 0 });
+      const started = Date.now();
+      const result = await runSsmCommand({ region: "us-east-1", awsProfile: null, instanceId: "i-abc123", command: "true" });
+      expect(result.exitCode).toBe(0);
+      // The bridge needs several commands per callback inside a 10s budget.
+      expect(Date.now() - started).toBeLessThan(600);
+      expect(ssmMock.commandCalls(GetCommandInvocationCommand)).toHaveLength(1);
+    });
+
+    it("keeps polling a command that is still running", async () => {
+      ssmMock.on(SendCommandCommand).resolves({ Command: { CommandId: "cmd-slow" } });
+      ssmMock
+        .on(GetCommandInvocationCommand)
+        .resolvesOnce({ Status: "Pending" })
+        .resolvesOnce({ Status: "InProgress" })
+        .resolves({ Status: "Success", StandardOutputContent: "done\n", ResponseCode: 0 });
+      const result = await runSsmCommand({ region: "us-east-1", awsProfile: null, instanceId: "i-abc123", command: "sleep 1" });
+      expect(result.stdout).toBe("done\n");
+      expect(ssmMock.commandCalls(GetCommandInvocationCommand)).toHaveLength(3);
     });
   });
 

@@ -11,8 +11,6 @@ npx vitest run src/__tests__/plugin.test.ts            # one file
 npx vitest run -t "bridge idle backoff"                # by test name
 ```
 
-`ssm-client.test.ts` is slow (~40s): `runSsmCommand` uses real timers to poll `GetCommandInvocation`, so each test waits out at least one ~2s poll, and the S3 large-output tests wait ~9s.
-
 ## How a command reaches the instance
 
 The worker never opens an interactive session to run commands. Everything goes through SSM `SendCommand` (`AWS-RunShellScript`) followed by polling `GetCommandInvocation`:

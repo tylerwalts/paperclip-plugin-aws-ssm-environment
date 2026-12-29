@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Command results are polled quickly at first (100, 150, 250, 400, 600 ms, then
+  every 1 s; 3 s for large-output commands) instead of after a fixed 2-3 s wait.
+  Every command used to cost at least 2 s even when it finished in
+  milliseconds, so Paperclip's sandbox callback bridge, which needs several
+  commands per callback, timed out and remote agent runs failed with "Sandbox
+  callback bridge process request ... timed out after 10000ms" and "Sandbox
+  bridge control command timed out after 15000ms". A command now returns in
+  about one SSM round trip (~0.5-0.8 s).
 - `assumeRoleArn` (optional): every AWS call first assumes this role, with
   `awsProfile` or the default chain as the source credentials. One Paperclip
   host can then drive bastions in other accounts. Credentials are cached per

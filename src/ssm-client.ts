@@ -315,6 +315,27 @@ export interface SsmRunCommandResult {
   timedOut: boolean;
 }
 
+/**
+ * Delays before each GetCommandInvocation poll: quick at first, then backing off.
+ *
+ * Most commands Paperclip sends finish on the host in milliseconds (its sandbox callback
+ * bridge's queue polls and file reads and writes), so the result is ready as soon as SSM
+ * has delivered the command and the agent has reported back, typically well under a second.
+ * A fixed 2-3s wait made every one of those cost at least 2s; the bridge needs several per
+ * callback and gives up on one after 10s, so remote agent runs failed with "Sandbox callback
+ * bridge process request ... timed out" and "Sandbox bridge control command timed out".
+ * Backing off to `max` keeps a long-running command at about one poll per `max`.
+ */
+export const SSM_POLL_DELAYS_MS = [100, 150, 250, 400, 600, 1000] as const;
+
+/**
+ * The delay before poll number `attempt` (0-based): the schedule above, then `maxMs` once it
+ * runs out. Never more than `maxMs`.
+ */
+export function ssmPollDelayMs(attempt: number, maxMs: number): number {
+  return attempt < SSM_POLL_DELAYS_MS.length ? Math.min(SSM_POLL_DELAYS_MS[attempt], maxMs) : maxMs;
+}
+
 export async function runSsmCommand(input: SsmRunCommandInput): Promise<SsmRunCommandResult> {
   const timeoutMs = input.timeoutMs ?? 30_000;
   const timeoutSec = Math.max(30, Math.floor(timeoutMs / 1000));
@@ -363,7 +384,6 @@ export async function runSsmCommand(input: SsmRunCommandInput): Promise<SsmRunCo
     );
   }
 
-  const pollIntervalMs = 2000;
   const deadline = Date.now() + timeoutMs + 15_000;
   let stdout = "";
   let stderr = "";
@@ -371,8 +391,8 @@ export async function runSsmCommand(input: SsmRunCommandInput): Promise<SsmRunCo
   let timedOut = false;
 
   try {
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    for (let attempt = 0; Date.now() < deadline; attempt++) {
+      await new Promise((r) => setTimeout(r, ssmPollDelayMs(attempt, 1000)));
       let invocation;
       try {
         invocation = await client.send(
@@ -484,7 +504,6 @@ async function runSsmCommandLargeOutput(
   }
 
   // Poll for completion
-  const pollIntervalMs = 3000;
   const deadline = Date.now() + timeoutMs + 15_000;
   let status = "";
   let responseCode: number | undefined;
@@ -495,8 +514,10 @@ async function runSsmCommandLargeOutput(
   let inlineStderr = "";
 
   try {
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    // Above the large-output threshold by construction, so these run for a while: back off
+    // to the old 3s once the quick first polls have missed.
+    for (let attempt = 0; Date.now() < deadline; attempt++) {
+      await new Promise((r) => setTimeout(r, ssmPollDelayMs(attempt, 3000)));
       let invocation;
       try {
         invocation = await client.send(

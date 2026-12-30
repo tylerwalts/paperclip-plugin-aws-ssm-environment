@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Upgrading: native file sync needs `outputS3Bucket`, plus two more grants:
+  the instance role `s3:PutObject` on `<bucket>/ssm-sync/*`, and the Paperclip
+  host `s3:GetObject` and `s3:DeleteObject` on the same prefix (see README,
+  "File sync"). The host's existing `ssm-input/*` grants cover the upload side.
+
+- Native file sync: the plugin implements `onEnvironmentSyncIn` and
+  `onEnvironmentSyncOut`. Paperclip stages its runner provider pack on a remote
+  host only through these hooks, so every remote agent run failed with
+  `runner_remote_provider_artifact_incompatible: this remote transport cannot
+  stage a provider pack`. Each mapping moves as one tar archive through the
+  output bucket around a single `SendCommand`; the scripts and their security
+  checks (workspace confinement through `realpath` and `/proc/self/fd`, modes
+  applied before rename, member checks on returned archives) are ported from
+  Paperclip's Kubernetes provider. Leases without `outputS3Bucket` set
+  `nativeFileSyncUnsupported`, which keeps Paperclip on its base64 fallback.
+- `infra/ai-bastion`: the instance role may write `ssm-sync/*`, the host policy
+  may read and delete it, and `ssm-sync/` objects expire after a day. IAM and
+  lifecycle only: updating a stack does not restart the instance.
+
 ## 0.2.0 (2026-12-29)
 
 - Upgrading: if you set `outputS3Bucket`, grant the Paperclip host

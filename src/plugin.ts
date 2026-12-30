@@ -8,10 +8,15 @@ import type {
   PluginEnvironmentDestroyLeaseParams,
   PluginEnvironmentRealizeWorkspaceParams,
   PluginEnvironmentExecuteParams,
+  PluginEnvironmentSyncInParams,
+  PluginEnvironmentSyncOutParams,
+  PluginEnvironmentSyncResult,
 } from "@paperclipai/plugin-sdk";
 import { parseSsmDriverConfig, requireSsmDriverConfig, type SsmDriverConfig } from "./config.js";
 import { BridgeIdleBackoff } from "./bridge-idle-backoff.js";
 import { shellQuoteForSsm } from "./shell.js";
+import { performSyncIn, performSyncOut } from "./file-sync.js";
+import { createSsmSyncExec } from "./ssm-sync-exec.js";
 import {
   assertSsmCliAvailable,
   resolveSsmInstanceByTag,
@@ -89,6 +94,44 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Lease metadata Paperclip reads to keep a lease on its base64 fallback instead of
+ * native file sync. Native sync moves bytes through the output bucket, so an
+ * environment without one opts out per lease.
+ */
+function fileSyncMetadata(config: SsmDriverConfig): Record<string, unknown> {
+  return config.outputS3Bucket ? { nativeFileSyncUnsupported: false } : { nativeFileSyncUnsupported: true };
+}
+
+/**
+ * Bind native file sync to the lease's instance and workspace. The workspace remote dir
+ * (`remoteCwd`) is the confinement root for every remote path, so a sync never runs
+ * without one.
+ */
+function resolveSyncTarget(params: PluginEnvironmentSyncInParams | PluginEnvironmentSyncOutParams) {
+  const config = requireSsmDriverConfig(params.config);
+  const metadata = params.lease.metadata;
+  const instanceId = leaseString(metadata, "instanceId");
+  if (!instanceId) throw new Error("SSM lease metadata missing instanceId for file sync.");
+  const remoteDir = leaseString(metadata, "remoteCwd");
+  if (!remoteDir) throw new Error("AWS SSM file sync requires a workspace remote dir (remoteCwd) on the lease.");
+  if (!config.outputS3Bucket) {
+    throw new Error("AWS SSM file sync requires outputS3Bucket: file bytes move through its ssm-input/ and ssm-sync/ prefixes.");
+  }
+  const exec = createSsmSyncExec({
+    region: leaseString(metadata, "region") ?? config.region,
+    awsProfile: leaseString(metadata, "awsProfile") ?? config.awsProfile,
+    assumeRoleArn: leaseString(metadata, "assumeRoleArn") ?? config.assumeRoleArn,
+    instanceId,
+    bucket: config.outputS3Bucket,
+  });
+  const timeoutMs = params.minimumTimeoutMs ?? FILE_SYNC_TIMEOUT_MS;
+  return { exec, remoteDir, timeoutMs };
+}
+
+/** Per-exec ceiling for native file sync when Paperclip names none. */
+const FILE_SYNC_TIMEOUT_MS = 300_000;
+
 const plugin = definePlugin({
   async setup() {},
 
@@ -153,6 +196,7 @@ const plugin = definePlugin({
         remoteWorkspacePath: config.remoteWorkspacePath,
         remoteCwd: resolved.remoteCwd,
         platformType: resolved.platformType,
+        ...fileSyncMetadata(config),
       },
     };
   },
@@ -177,6 +221,7 @@ const plugin = definePlugin({
         assumeRoleArn: config.assumeRoleArn,
         instanceId: resolved.instanceId,
         remoteCwd: resolved.remoteCwd,
+        ...fileSyncMetadata(config),
         resumedAt: new Date().toISOString(),
       },
     };
@@ -292,6 +337,20 @@ const plugin = definePlugin({
       signal: null,
       timedOut: result.timedOut,
     };
+  },
+
+  // Native file sync. Defining both hooks makes the worker advertise
+  // `environmentSyncIn`/`environmentSyncOut`; Paperclip then stages its runner
+  // provider pack, workspaces and assets through them (it refuses to stage a
+  // provider pack on a remote without them). See file-sync.ts.
+  async onEnvironmentSyncIn(params: PluginEnvironmentSyncInParams): Promise<PluginEnvironmentSyncResult> {
+    const { exec, remoteDir, timeoutMs } = resolveSyncTarget(params);
+    return await performSyncIn({ exec, operations: params.operations, remoteDir, timeoutMs });
+  },
+
+  async onEnvironmentSyncOut(params: PluginEnvironmentSyncOutParams): Promise<PluginEnvironmentSyncResult> {
+    const { exec, remoteDir, timeoutMs } = resolveSyncTarget(params);
+    return await performSyncOut({ exec, operations: params.operations, remoteDir, timeoutMs });
   },
 });
 

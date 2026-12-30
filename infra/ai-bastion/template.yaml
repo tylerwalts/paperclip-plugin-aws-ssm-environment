@@ -246,6 +246,48 @@ Resources:
             unzip -q /tmp/awscliv2.zip -d /tmp && /tmp/aws/install && rm -rf /tmp/aws /tmp/awscliv2.zip
           fi
 
+          # Paperclip starts a callback bridge (node .../paperclip-bridge-server.mjs)
+          # for each run and, at the end of the run, deletes its directory without
+          # stopping it. A pod-based sandbox dies with the run; this host lives on,
+          # so one orphaned bridge would pile up per run. Every 10 minutes, stop the
+          # bridges whose script has been deleted. A live bridge's script exists.
+          cat > /usr/local/sbin/paperclip-reap-bridges <<'EOF'
+          #!/bin/sh
+          for pid in $(pgrep -f 'paperclip-bridge-server\.mjs$'); do
+            script=$(tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | sed -n 2p)
+            case "$script" in
+              */paperclip-bridge-server.mjs) ;;
+              *) continue ;;
+            esac
+            case "$script" in
+              /*) path=$script ;;
+              *) path=/proc/$pid/cwd/$script ;;
+            esac
+            [ -e "$path" ] && continue
+            logger -t paperclip-reap-bridges "stopping orphaned bridge $pid ($script)"
+            kill -TERM "$pid" 2>/dev/null || true
+          done
+          EOF
+          chmod 755 /usr/local/sbin/paperclip-reap-bridges
+          cat > /etc/systemd/system/paperclip-reap-bridges.service <<'EOF'
+          [Unit]
+          Description=Stop Paperclip callback bridges whose run directory was deleted
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/paperclip-reap-bridges
+          EOF
+          cat > /etc/systemd/system/paperclip-reap-bridges.timer <<'EOF'
+          [Unit]
+          Description=Stop orphaned Paperclip callback bridges every 10 minutes
+          [Timer]
+          OnBootSec=10min
+          OnUnitActiveSec=10min
+          [Install]
+          WantedBy=timers.target
+          EOF
+          systemctl daemon-reload
+          systemctl enable --now paperclip-reap-bridges.timer
+
           # Site-specific tooling, layered on the base without forking this template.
           url="${BootstrapExtensionUrl}"
           if [ -n "$url" ]; then

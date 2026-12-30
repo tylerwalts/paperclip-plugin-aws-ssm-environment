@@ -322,6 +322,9 @@ const plugin = definePlugin({
       largeOutput: useLargeOutput,
       outputS3Bucket: useLargeOutput ? config.outputS3Bucket ?? undefined : undefined,
       stdinS3Bucket: config.outputS3Bucket ?? undefined,
+      // Bridge control messages are bounded by design; everything else may print more than
+      // SSM returns inline (Paperclip reads runner state files as base64 on stdout).
+      overflowS3Bucket: isBridgeControlMessage ? undefined : config.outputS3Bucket ?? undefined,
       timeoutMs,
     });
 

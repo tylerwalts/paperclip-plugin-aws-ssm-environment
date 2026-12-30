@@ -244,10 +244,15 @@ and stderr). Output beyond 24 KB is lost unless S3 capture is configured.
 
 S3 capture operates as follows:
 
-- Trigger: `outputS3Bucket` is set, and the command timeout is greater than
-  `largeOutputTimeoutThresholdMs`.
-- The instance writes full output to `s3://<bucket>/ssm-output/…`.
-- The plugin reads the output back from S3.
+- Long commands: with `outputS3Bucket` set and a command timeout greater than
+  `largeOutputTimeoutThresholdMs`, the instance writes full output to
+  `s3://<bucket>/ssm-output/…` and the plugin always reads it from there.
+- Every other command (except the callback bridge's small control messages)
+  also has SSM write its output to `ssm-output/overflow/…`. The plugin reads
+  that copy only when a stream reaches the 24 KB cap, so short commands that
+  print a lot (Paperclip reads runner state files as base64) come back whole.
+  If that copy is missing, the command fails rather than returning cut-off
+  output.
 
 Required permissions:
 

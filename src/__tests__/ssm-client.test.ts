@@ -18,6 +18,7 @@ import {
   S3_STDIN_THRESHOLD_BYTES,
   S3_STDIN_NO_CLI_EXIT,
   buildStagedStdinCommand,
+  SSM_INLINE_OVERFLOW_AT,
 } from "../ssm-client.js";
 
 const ssmMock = mockClient(SSMClient);
@@ -346,6 +347,49 @@ describe("ssm-client helpers", () => {
       ).rejects.toMatchObject({
         message: expect.not.stringContaining(SSM_TERMINAL_INSTANCE_HINT),
       });
+    });
+  });
+
+  describe("output past SSM's 24KB inline cap", () => {
+    const base = { region: "us-west-2", awsProfile: null, instanceId: "i-abc123", command: "base64 < state.json" } as const;
+    const full = "A".repeat(250_000);
+
+    beforeEach(() => {
+      s3Mock.reset();
+      ssmMock.on(SendCommandCommand).resolves({ Command: { CommandId: "cmd-1" } });
+    });
+
+    it("returns the full stream from S3 when the inline copy reached the cap", async () => {
+      ssmMock.on(GetCommandInvocationCommand).resolves({ Status: "Success", ResponseCode: 0, StandardOutputContent: full.slice(0, 24_000) });
+      s3Mock.on(GetObjectCommand).callsFake(() => ({ Body: { transformToString: async () => full } }));
+      const result = await runSsmCommand({ ...base, overflowS3Bucket: "out-bucket", timeoutMs: 10_000 });
+      expect(result.stdout).toBe(full);
+
+      const send = ssmMock.commandCalls(SendCommandCommand)[0].args[0].input;
+      expect(send.OutputS3BucketName).toBe("out-bucket");
+      expect(send.OutputS3KeyPrefix).toMatch(/^ssm-output\/overflow\//);
+      const get = s3Mock.commandCalls(GetObjectCommand)[0].args[0].input;
+      expect(get.Key).toBe(`${send.OutputS3KeyPrefix}/cmd-1/i-abc123/awsrunShellScript/0.awsrunShellScript/stdout`);
+    });
+
+    it("never touches S3 for output under the cap", async () => {
+      ssmMock.on(GetCommandInvocationCommand).resolves({ Status: "Success", ResponseCode: 0, StandardOutputContent: "x".repeat(SSM_INLINE_OVERFLOW_AT - 1) });
+      const result = await runSsmCommand({ ...base, overflowS3Bucket: "out-bucket" });
+      expect(result.stdout).toHaveLength(SSM_INLINE_OVERFLOW_AT - 1);
+      expect(s3Mock.commandCalls(GetObjectCommand)).toHaveLength(0);
+    });
+
+    it("refuses to return cut-off output when the S3 copy is missing", async () => {
+      ssmMock.on(GetCommandInvocationCommand).resolves({ Status: "Success", ResponseCode: 0, StandardOutputContent: full.slice(0, 24_000) });
+      s3Mock.on(GetObjectCommand).rejects(Object.assign(new Error("NoSuchKey"), { name: "NoSuchKey" }));
+      await expect(runSsmCommand({ ...base, overflowS3Bucket: "out-bucket" })).rejects.toThrow(/reached the 24KB inline limit but its S3 copy is missing/);
+    });
+
+    it("sends no S3 output location without a bucket", async () => {
+      ssmMock.on(GetCommandInvocationCommand).resolves({ Status: "Success", ResponseCode: 0, StandardOutputContent: "ok" });
+      await runSsmCommand(base);
+      const send = ssmMock.commandCalls(SendCommandCommand)[0].args[0].input;
+      expect(send.OutputS3BucketName).toBeUndefined();
     });
   });
 

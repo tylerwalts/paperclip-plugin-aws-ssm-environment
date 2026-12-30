@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Output past SSM's 24 KB inline cap is no longer cut off for short commands.
+  With `outputS3Bucket` set, every command except the callback bridge's control
+  messages also has SSM write its output to `ssm-output/overflow/`, and the
+  plugin reads that copy when a stream reaches the cap (missing copy: an error,
+  never truncated output). Paperclip reads runner state files as base64 on
+  stdout under a 10 s timeout, below `largeOutputTimeoutThresholdMs`; a 185 KB
+  session state came back as its first 24,000 characters and failed remote runs
+  with `runner_harness_state_mismatch: provider_state_unreadable`. No new
+  permissions: it uses the existing `ssm-output/*` grants.
+
 ## 0.3.0 (2026-12-29)
 
 - Upgrading: native file sync needs `outputS3Bucket`, plus two more grants:

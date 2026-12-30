@@ -2,11 +2,14 @@
 
 ## Unreleased
 
+## 0.3.0 (2026-12-29)
+
 - Upgrading: native file sync needs `outputS3Bucket`, plus two more grants:
   the instance role `s3:PutObject` on `<bucket>/ssm-sync/*`, and the Paperclip
   host `s3:GetObject` and `s3:DeleteObject` on the same prefix (see README,
   "File sync"). The host's existing `ssm-input/*` grants cover the upload side.
-
+  With the bucket set but these grants missing, file sync fails; only leases
+  without a bucket fall back to Paperclip's base64 transfer.
 - Native file sync: the plugin implements `onEnvironmentSyncIn` and
   `onEnvironmentSyncOut`. Paperclip stages its runner provider pack on a remote
   host only through these hooks, so every remote agent run failed with

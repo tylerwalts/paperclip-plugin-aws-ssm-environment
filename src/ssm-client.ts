@@ -10,7 +10,7 @@ import {
   TerminateSessionCommand,
   type InstanceInformation,
 } from "@aws-sdk/client-ssm";
-import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
+import { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { fromIni } from "@aws-sdk/credential-provider-ini";
 import { fromTemporaryCredentials } from "@aws-sdk/credential-providers";
 import type { AwsCredentialIdentityProvider } from "@aws-sdk/types";
@@ -306,6 +306,11 @@ export interface SsmRunCommandInput {
   largeOutput?: boolean;
   /** S3 bucket for large output capture. Required when largeOutput is true. */
   outputS3Bucket?: string;
+  /**
+   * S3 bucket to carry large stdin through (`ssm-input/`), normally the same bucket as
+   * `outputS3Bucket`. Without it, stdin goes up as one SendCommand per 32KB chunk.
+   */
+  stdinS3Bucket?: string;
 }
 
 export interface SsmRunCommandResult {
@@ -640,11 +645,91 @@ async function readCommandStream(input: {
 // Max chars per SendCommand printf chunk. Keep well under 100KB API limit.
 const SSM_STDIN_CHUNK_SIZE = 32_000;
 
+/**
+ * Stdin larger than this goes through S3 when a bucket is configured. Paperclip hands an
+ * environment up to 96MB of file data as one command's stdin (its runner and workspace
+ * uploads). At one SendCommand per 32KB chunk that is thousands of commands and tens of
+ * minutes, far past Paperclip's 330s limit per command, so remote runs failed with
+ * `RPC call "environmentExecute" timed out after 330000ms`. Small stdin (the callback
+ * bridge's control traffic) stays on the chunked path: one or two commands, no S3 round trip.
+ */
+export const S3_STDIN_THRESHOLD_BYTES = 64 * 1024;
+
+/** Exit code the staged-stdin command uses when the host has no AWS CLI. */
+export const S3_STDIN_NO_CLI_EXIT = 96;
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/** The shell command that fetches staged stdin from S3 and feeds it to `command`. */
+export function buildStagedStdinCommand(input: {
+  command: string;
+  bucket: string;
+  key: string;
+  region: string;
+  tmpFile: string;
+}): string {
+  const src = shellSingleQuote(`s3://${input.bucket}/${input.key}`);
+  const tmp = shellSingleQuote(input.tmpFile);
+  return [
+    `command -v aws >/dev/null 2>&1 || exit ${S3_STDIN_NO_CLI_EXIT}`,
+    `if ! aws s3 cp --only-show-errors --region ${shellSingleQuote(input.region)} ${src} ${tmp}; then`
+      + ` echo "paperclip-aws-ssm: could not fetch staged stdin from ${input.bucket}" >&2; rm -f ${tmp}; exit 1; fi`,
+    `(${input.command}) < ${tmp}; __exit=$?; rm -f ${tmp}; exit $__exit`,
+  ].join("\n");
+}
+
+async function runSsmCommandWithS3Stdin(
+  input: SsmRunCommandInput & { stdin: string; stdinS3Bucket: string },
+  timeoutMs: number,
+): Promise<SsmRunCommandResult | null> {
+  const tag = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const key = `ssm-input/${tag}`;
+  const s3 = buildS3Client(input);
+  try {
+    try {
+      await s3.send(new PutObjectCommand({ Bucket: input.stdinS3Bucket, Key: key, Body: Buffer.from(input.stdin, "utf8") }));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new SsmDriverError(`Failed to stage stdin in s3://${input.stdinS3Bucket}/${key}: ${message}`);
+    }
+    const result = await runSsmCommand({
+      region: input.region,
+      awsProfile: input.awsProfile,
+      assumeRoleArn: input.assumeRoleArn,
+      instanceId: input.instanceId,
+      command: buildStagedStdinCommand({
+        command: input.command,
+        bucket: input.stdinS3Bucket,
+        key,
+        region: input.region,
+        tmpFile: `/tmp/.paperclip-stdin-${tag}`,
+      }),
+      timeoutMs,
+    });
+    // No AWS CLI on this host: tell the caller to fall back to chunked upload.
+    if (result.exitCode === S3_STDIN_NO_CLI_EXIT) return null;
+    return result;
+  } finally {
+    // Best effort; the bucket's ssm-input/ lifecycle rule removes anything left behind.
+    await s3.send(new DeleteObjectCommand({ Bucket: input.stdinS3Bucket, Key: key })).catch(() => undefined);
+    s3.destroy();
+  }
+}
+
 async function runSsmCommandWithStdin(
   input: SsmRunCommandInput & { stdin: string },
   timeoutMs: number,
   _timeoutSec: number,
 ): Promise<SsmRunCommandResult> {
+  if (input.stdinS3Bucket && Buffer.byteLength(input.stdin, "utf8") > S3_STDIN_THRESHOLD_BYTES) {
+    const staged = await runSsmCommandWithS3Stdin(
+      input as SsmRunCommandInput & { stdin: string; stdinS3Bucket: string },
+      timeoutMs,
+    );
+    if (staged) return staged;
+  }
   const tmpFile = `/tmp/.paperclip-stdin-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const stdinData = input.stdin;
 

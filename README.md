@@ -170,6 +170,11 @@ Attach this IAM policy to the Paperclip host's credentials:
     },
     {
       "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::YOUR-OUTPUT-BUCKET/ssm-input/*"
+    },
+    {
+      "Effect": "Allow",
       "Action": "s3:ListBucket",
       "Resource": "arn:aws:s3:::YOUR-OUTPUT-BUCKET"
     }
@@ -178,7 +183,7 @@ Attach this IAM policy to the Paperclip host's credentials:
 ```
 
 - Replace `YOUR-OUTPUT-BUCKET` with the `outputS3Bucket` value.
-- If you do not use S3 output capture, remove the two S3 statements.
+- If you do not set `outputS3Bucket`, remove the three S3 statements.
 - `s3:ListBucket` makes a missing object return 404 instead of 403. Without
   it, the plugin cannot tell a missing object from a permissions error.
 
@@ -246,6 +251,32 @@ Required permissions:
 | Instance role | `s3:PutObject` | `<bucket>/ssm-output/*` |
 | Paperclip host | `s3:GetObject` | `<bucket>/ssm-output/*` |
 | Paperclip host | `s3:ListBucket` | `<bucket>` |
+
+## Large stdin
+
+SSM Run Command has no stdin, so the plugin writes stdin to a file on the
+host first. Without a bucket, that takes one `SendCommand` per 32 KB chunk.
+Paperclip hands an environment up to 96 MB of file data as one command's stdin
+(its runner and workspace uploads), which at that rate takes tens of minutes and
+fails Paperclip's 330 s limit per command:
+`RPC call "environmentExecute" timed out after 330000ms`.
+
+When `outputS3Bucket` is set, stdin over 64 KB goes through S3 instead:
+
+- The plugin uploads it to `s3://<bucket>/ssm-input/<id>`.
+- One command on the host fetches it with `aws s3 cp` and feeds it to the real
+  command, so no credentials appear in SSM's command history.
+- The plugin deletes the object afterwards. The template's bucket also expires
+  `ssm-input/` after a day, for anything a crashed host left behind.
+- A host without the AWS CLI falls back to the chunked upload. The template
+  installs the CLI.
+
+Required permissions:
+
+| Principal | Actions | Resource |
+| --- | --- | --- |
+| Instance role | `s3:GetObject` | `<bucket>/ssm-input/*` |
+| Paperclip host | `s3:PutObject`, `s3:DeleteObject` | `<bucket>/ssm-input/*` |
 
 ## Troubleshooting
 

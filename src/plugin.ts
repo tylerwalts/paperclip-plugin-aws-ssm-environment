@@ -276,6 +276,7 @@ const plugin = definePlugin({
       stdin: params.stdin,
       largeOutput: useLargeOutput,
       outputS3Bucket: useLargeOutput ? config.outputS3Bucket ?? undefined : undefined,
+      stdinS3Bucket: config.outputS3Bucket ?? undefined,
       timeoutMs,
     });
 

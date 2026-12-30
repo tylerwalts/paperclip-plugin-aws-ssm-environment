@@ -113,6 +113,12 @@ Resources:
           - Id: ExpireCommandOutput
             Status: Enabled
             ExpirationInDays: 14
+          # Staged stdin (large uploads). The plugin deletes each object after its
+          # command; this only catches one a crashed host left behind.
+          - Id: ExpireStagedStdin
+            Status: Enabled
+            Prefix: ssm-input/
+            ExpirationInDays: 1
 
   InstanceRole:
     Type: AWS::IAM::Role
@@ -137,6 +143,10 @@ Resources:
               - Effect: Allow
                 Action: [s3:PutObject, s3:PutObjectAcl]
                 Resource: !Sub "${OutputBucket.Arn}/ssm-output/*"
+              # Large stdin the plugin stages for a command (aws s3 cp on the host).
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${OutputBucket.Arn}/ssm-input/*"
               - Effect: Allow
                 Action: [s3:GetEncryptionConfiguration, s3:GetBucketLocation]
                 Resource: !GetAtt OutputBucket.Arn
@@ -219,15 +229,18 @@ Resources:
           EOF
           fi
 
+          # AWS CLI v2: the plugin fetches large stdin from the output bucket with it,
+          # and an s3:// bootstrap extension needs it too.
+          if ! command -v aws >/dev/null; then
+            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o /tmp/awscliv2.zip
+            unzip -q /tmp/awscliv2.zip -d /tmp && /tmp/aws/install && rm -rf /tmp/aws /tmp/awscliv2.zip
+          fi
+
           # Site-specific tooling, layered on the base without forking this template.
           url="${BootstrapExtensionUrl}"
           if [ -n "$url" ]; then
             case "$url" in
               s3://*)
-                if ! command -v aws >/dev/null; then
-                  curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o /tmp/awscliv2.zip
-                  unzip -q /tmp/awscliv2.zip -d /tmp && /tmp/aws/install && rm -rf /tmp/aws /tmp/awscliv2.zip
-                fi
                 aws s3 cp --region "${AWS::Region}" "$url" /tmp/bootstrap-extension.sh ;;
               *) curl -fsSL "$url" -o /tmp/bootstrap-extension.sh ;;
             esac
@@ -262,6 +275,10 @@ Resources:
           - Effect: Allow
             Action: s3:GetObject
             Resource: !Sub "${OutputBucket.Arn}/ssm-output/*"
+          # Stdin over 64KB is staged under ssm-input/ for one command, then deleted.
+          - Effect: Allow
+            Action: [s3:PutObject, s3:DeleteObject]
+            Resource: !Sub "${OutputBucket.Arn}/ssm-input/*"
           # Without ListBucket a missing object reads as 403 instead of 404,
           # which the plugin can't tell apart from a permissions problem.
           - Effect: Allow

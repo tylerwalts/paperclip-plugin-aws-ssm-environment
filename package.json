@@ -1,6 +1,6 @@
 {
   "name": "paperclip-plugin-aws-ssm-environment",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "private": true,
   "description": "AWS SSM environment driver for Paperclip — run agents on a persistent EC2/hybrid instance over AWS Systems Manager, no inbound SSH required.",

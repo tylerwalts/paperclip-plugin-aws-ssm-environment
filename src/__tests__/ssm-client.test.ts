@@ -6,7 +6,7 @@ import {
   SendCommandCommand,
   GetCommandInvocationCommand,
 } from "@aws-sdk/client-ssm";
-import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
+import { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import {
   SSM_TERMINAL_INSTANCE_HINT,
   SsmDriverError,
@@ -15,6 +15,9 @@ import {
   runSsmCommand,
   ssmPollDelayMs,
   SSM_POLL_DELAYS_MS,
+  S3_STDIN_THRESHOLD_BYTES,
+  S3_STDIN_NO_CLI_EXIT,
+  buildStagedStdinCommand,
 } from "../ssm-client.js";
 
 const ssmMock = mockClient(SSMClient);
@@ -230,6 +233,68 @@ describe("ssm-client helpers", () => {
       const result = await runSsmCommand({ region: "us-east-1", awsProfile: null, instanceId: "i-abc123", command: "sleep 1" });
       expect(result.stdout).toBe("done\n");
       expect(ssmMock.commandCalls(GetCommandInvocationCommand)).toHaveLength(3);
+    });
+  });
+
+  describe("large stdin staged through S3", () => {
+    const base = { region: "us-west-2", awsProfile: null, instanceId: "i-abc123", command: "base64 -d > /tmp/out" } as const;
+    const big = "x".repeat(S3_STDIN_THRESHOLD_BYTES + 1);
+
+    beforeEach(() => {
+      s3Mock.reset();
+      s3Mock.on(PutObjectCommand).resolves({});
+      s3Mock.on(DeleteObjectCommand).resolves({});
+      ssmMock.on(SendCommandCommand).resolves({ Command: { CommandId: "cmd-1" } });
+    });
+
+    it("stages large stdin in S3 and runs one command, not one per 32KB", async () => {
+      ssmMock.on(GetCommandInvocationCommand).resolves({ Status: "Success", StandardOutputContent: "ok", ResponseCode: 0 });
+      const result = await runSsmCommand({ ...base, stdin: big, stdinS3Bucket: "out-bucket" });
+      expect(result).toMatchObject({ exitCode: 0, stdout: "ok" });
+
+      const put = s3Mock.commandCalls(PutObjectCommand)[0].args[0].input;
+      expect(put.Bucket).toBe("out-bucket");
+      expect(put.Key).toMatch(/^ssm-input\//);
+      expect(Buffer.from(put.Body as Buffer).toString("utf8")).toBe(big);
+
+      const sends = ssmMock.commandCalls(SendCommandCommand);
+      expect(sends).toHaveLength(1);
+      const script = sends[0].args[0].input.Parameters!.commands![0];
+      expect(script).toContain(`aws s3 cp --only-show-errors --region 'us-west-2' 's3://out-bucket/${put.Key}'`);
+      expect(script).toContain("(base64 -d > /tmp/out) <");
+
+      expect(s3Mock.commandCalls(DeleteObjectCommand)[0].args[0].input).toEqual({ Bucket: "out-bucket", Key: put.Key });
+    });
+
+    it("falls back to chunked upload on a host without the AWS CLI", async () => {
+      ssmMock
+        .on(GetCommandInvocationCommand)
+        .resolvesOnce({ Status: "Failed", ResponseCode: S3_STDIN_NO_CLI_EXIT })
+        .resolves({ Status: "Success", StandardOutputContent: "", ResponseCode: 0 });
+      const result = await runSsmCommand({ ...base, stdin: big, stdinS3Bucket: "out-bucket" });
+      expect(result.exitCode).toBe(0);
+      const scripts = ssmMock.commandCalls(SendCommandCommand).map((c) => c.args[0].input.Parameters!.commands![0]);
+      expect(scripts.some((c) => c.startsWith("printf '%s'"))).toBe(true);
+      expect(s3Mock.commandCalls(DeleteObjectCommand)).toHaveLength(1);
+    });
+
+    it("deletes the staged object even when the command fails", async () => {
+      ssmMock.on(GetCommandInvocationCommand).resolves({ Status: "Failed", ResponseCode: 2 });
+      const result = await runSsmCommand({ ...base, stdin: big, stdinS3Bucket: "out-bucket" });
+      expect(result.exitCode).toBe(2);
+      expect(s3Mock.commandCalls(DeleteObjectCommand)).toHaveLength(1);
+    });
+
+    it("keeps small stdin, such as bridge control traffic, off S3", async () => {
+      ssmMock.on(GetCommandInvocationCommand).resolves({ Status: "Success", StandardOutputContent: "", ResponseCode: 0 });
+      await runSsmCommand({ ...base, stdin: "small", stdinS3Bucket: "out-bucket" });
+      expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(0);
+    });
+
+    it("quotes the source, region and temp path for the shell", () => {
+      const cmd = buildStagedStdinCommand({ command: "cat", bucket: "b", key: "ssm-input/k", region: "us-west-2", tmpFile: "/tmp/it's" });
+      expect(cmd).toContain("'/tmp/it'\\''s'");
+      expect(cmd.split("\n")[0]).toBe(`command -v aws >/dev/null 2>&1 || exit ${S3_STDIN_NO_CLI_EXIT}`);
     });
   });
 

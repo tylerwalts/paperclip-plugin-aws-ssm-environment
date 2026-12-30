@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Stdin over 64 KB goes through the output bucket (`ssm-input/`) when
+  `outputS3Bucket` is set: the plugin uploads it and one command fetches it
+  with `aws s3 cp`, instead of one `SendCommand` per 32 KB chunk. Paperclip's
+  runner and workspace uploads (up to 96 MB per command) took tens of minutes
+  that way and failed with `RPC call "environmentExecute" timed out after
+  330000ms`. Hosts without the AWS CLI fall back to the chunked upload.
+- `infra/ai-bastion`: always installs AWS CLI v2; the instance role may read
+  `ssm-input/*` and the host policy may write and delete it; `ssm-input/`
+  objects expire after a day. Updating an existing stack changes the instance's
+  user data, which stops and starts the instance (the disk is kept).
+
 ## 0.1.0 (2026-12-29)
 
 - Initial release: AWS SSM environment driver as a Paperclip plugin

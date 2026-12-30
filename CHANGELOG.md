@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Reference bastion: a systemd timer stops orphaned callback bridges. Paperclip
+  starts a `paperclip-bridge-server.mjs` process for each run and, at the end
+  of the run, deletes its directory without stopping it, so a long-lived host
+  gained one idle node process per run (18 after a day of runs). Every 10
+  minutes `paperclip-reap-bridges` stops each bridge whose script file is gone;
+  a live bridge's script still exists. New instances only; on an existing one,
+  install it through `connect`. Updating an existing stack changes the
+  instance's user data, which stops and starts the instance (the disk is kept)
+  but does not rerun the bootstrap.
+
 ## 0.3.1 (2026-12-30)
 
 - Output past SSM's 24 KB inline cap is no longer cut off for short commands.

@@ -17,6 +17,13 @@ needs only the AWS CLI. You don't need CDK, Terraform, or Node.
 First boot installs git, ripgrep, build tools, Node 24, and the agent CLIs in
 `NpmPackages` (default: Claude Code). Agent workspaces live in `/opt/paperclip`.
 
+It also installs a systemd timer, `paperclip-reap-bridges.timer`. Paperclip
+starts a callback bridge process for each run and, at the end of the run,
+deletes the bridge's directory without stopping it. Every 10 minutes the timer
+stops each bridge whose script file is gone, logging to the journal
+(`journalctl -t paperclip-reap-bridges`). An instance created before this
+timer existed doesn't have it: install it through `connect`.
+
 Rough cost in us-east-1: about $65/month while running (instance, volume, and
 public IPv4 address), and about $4/month while stopped.
 

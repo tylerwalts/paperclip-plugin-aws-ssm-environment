@@ -311,6 +311,12 @@ export interface SsmRunCommandInput {
    * `outputS3Bucket`. Without it, stdin goes up as one SendCommand per 32KB chunk.
    */
   stdinS3Bucket?: string;
+  /**
+   * S3 bucket SSM also writes the command's output to (`ssm-output/overflow/`), read only
+   * when a stream reaches GetCommandInvocation's 24KB inline cap. Without it, output past
+   * the cap comes back silently truncated.
+   */
+  overflowS3Bucket?: string;
 }
 
 export interface SsmRunCommandResult {
@@ -361,6 +367,9 @@ export async function runSsmCommand(input: SsmRunCommandInput): Promise<SsmRunCo
 
   const client = buildSsmClient(input);
   const command = input.command;
+  const overflowPrefix = input.overflowS3Bucket
+    ? `ssm-output/overflow/${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    : null;
 
   let commandId: string;
   try {
@@ -373,6 +382,7 @@ export async function runSsmCommand(input: SsmRunCommandInput): Promise<SsmRunCo
           executionTimeout: [String(timeoutSec)],
         },
         TimeoutSeconds: timeoutSec + 10,
+        ...(overflowPrefix ? { OutputS3BucketName: input.overflowS3Bucket, OutputS3KeyPrefix: overflowPrefix } : {}),
       }),
     );
     commandId = sendResponse.Command?.CommandId ?? "";
@@ -438,6 +448,23 @@ export async function runSsmCommand(input: SsmRunCommandInput): Promise<SsmRunCo
     }
   } finally {
     client.destroy();
+  }
+
+  if (overflowPrefix && input.overflowS3Bucket
+    && (stdout.length >= SSM_INLINE_OVERFLOW_AT || stderr.length >= SSM_INLINE_OVERFLOW_AT)) {
+    const s3Client = buildS3Client(input);
+    const keyFor = (stream: string) =>
+      `${overflowPrefix}/${commandId}/${input.instanceId}/awsrunShellScript/0.awsrunShellScript/${stream}`;
+    try {
+      if (stdout.length >= SSM_INLINE_OVERFLOW_AT) {
+        stdout = await readOverflowStream(s3Client, input.overflowS3Bucket, keyFor("stdout"), stdout, "stdout");
+      }
+      if (stderr.length >= SSM_INLINE_OVERFLOW_AT) {
+        stderr = await readOverflowStream(s3Client, input.overflowS3Bucket, keyFor("stderr"), stderr, "stderr");
+      }
+    } finally {
+      s3Client.destroy();
+    }
   }
 
   return { stdout, stderr, exitCode, timedOut };
@@ -588,6 +615,15 @@ export function buildS3Client(input: SsmAuthInput): S3Client {
 /** Ceiling on what GetCommandInvocation returns per stream. */
 const SSM_INLINE_OUTPUT_LIMIT = 24_000;
 
+/**
+ * Inline output this long may have been cut at the cap, so the S3 copy is read instead.
+ * A little under the cap: reading the S3 copy of a complete stream is harmless, missing a
+ * truncated one is not. Paperclip reads runner state files this way (`base64 < file`
+ * under a 10s timeout) and a 185KB session state came back cut at 24,000 characters,
+ * failing the run with `runner_harness_state_mismatch: provider_state_unreadable`.
+ */
+export const SSM_INLINE_OVERFLOW_AT = 23_500;
+
 const S3_MISSING_OBJECT_ERROR_NAMES = new Set(["NoSuchKey", "NotFound"]);
 
 /**
@@ -640,6 +676,28 @@ async function readCommandStream(input: {
     );
     return input.inline;
   }
+}
+
+/**
+ * The S3 copy of a stream whose inline copy reached the overflow mark. Unlike
+ * {@link readCommandStream}, a missing object is not "no output": the stream had at least
+ * that much, so the copy is missing. Inline text under the hard cap is complete and used
+ * as is; at the cap it is not, and returning it would hand the caller cut-off output.
+ */
+async function readOverflowStream(
+  client: S3Client,
+  bucket: string,
+  key: string,
+  inline: string,
+  stream: "stdout" | "stderr",
+): Promise<string> {
+  const full = await readCommandStream({ client, bucket, key, inline, stream });
+  if (full.length > 0) return full;
+  if (inline.length < SSM_INLINE_OUTPUT_LIMIT) return inline;
+  throw new SsmDriverError(
+    `SSM command ${stream} reached the 24KB inline limit but its S3 copy is missing `
+      + `(bucket=${bucket} key=${key}). Check that the instance role can write ssm-output/* in that bucket.`,
+  );
 }
 
 // Max chars per SendCommand printf chunk. Keep well under 100KB API limit.
@@ -707,6 +765,7 @@ async function runSsmCommandWithS3Stdin(
         tmpFile: `/tmp/.paperclip-stdin-${tag}`,
       }),
       timeoutMs,
+      overflowS3Bucket: input.overflowS3Bucket,
     });
     // No AWS CLI on this host: tell the caller to fall back to chunked upload.
     if (result.exitCode === S3_STDIN_NO_CLI_EXIT) return null;
@@ -791,6 +850,7 @@ async function runSsmCommandWithStdin(
     instanceId: input.instanceId,
     command: `(${input.command}) < '${tmpFile}'; __exit=$?; rm -f '${tmpFile}'; exit $__exit`,
     timeoutMs,
+    overflowS3Bucket: input.overflowS3Bucket,
   });
 
   return result;

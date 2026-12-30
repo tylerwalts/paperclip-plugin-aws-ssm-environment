@@ -436,10 +436,27 @@ describe("execute", () => {
     });
 
     expect(mockedRun).toHaveBeenCalledWith(
-      expect.objectContaining({ largeOutput: false, outputS3Bucket: undefined }),
+      expect.objectContaining({ largeOutput: false, outputS3Bucket: undefined, overflowS3Bucket: undefined }),
     );
     // And its deadline is bounded rather than multi-hour.
     expect(mockedRun.mock.calls[0][0].timeoutMs).toBe(60_000);
+  });
+
+  it("lets ordinary short commands fetch output past SSM's inline cap from the bucket", async () => {
+    // Paperclip reads runner state as `base64 < file` under a 10s timeout: below the
+    // large-output threshold, yet far over 24KB.
+    mockedRun.mockResolvedValue({ stdout: "", stderr: "", exitCode: 0, timedOut: false });
+    const harness = makeHarness();
+    await harness.execute({
+      ...baseParams({ ...BASE_CONFIG, outputS3Bucket: "my-output-bucket" }),
+      lease: LEASE,
+      command: "sh",
+      args: ["-c", "test -f state.json && base64 < state.json"],
+      timeoutMs: 10_000,
+    });
+    expect(mockedRun).toHaveBeenCalledWith(
+      expect.objectContaining({ largeOutput: false, overflowS3Bucket: "my-output-bucket" }),
+    );
   });
 
   describe("bridge idle backoff", () => {

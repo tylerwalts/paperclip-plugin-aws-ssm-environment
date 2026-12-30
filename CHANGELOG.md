@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.2 (2026-12-30)
+
 - Reference bastion: a systemd timer stops orphaned callback bridges. Paperclip
   starts a `paperclip-bridge-server.mjs` process for each run and, at the end
   of the run, deletes its directory without stopping it, so a long-lived host

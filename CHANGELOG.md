@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.1 (2026-12-30)
+
 - Output past SSM's 24 KB inline cap is no longer cut off for short commands.
   With `outputS3Bucket` set, every command except the callback bridge's control
   messages also has SSM write its output to `ssm-output/overflow/`, and the

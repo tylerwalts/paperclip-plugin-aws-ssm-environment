@@ -119,6 +119,12 @@ Resources:
             Status: Enabled
             Prefix: ssm-input/
             ExpirationInDays: 1
+          # Native file sync output (workspace and asset archives the host returns).
+          # The plugin deletes each object once it has read it.
+          - Id: ExpireSyncOutput
+            Status: Enabled
+            Prefix: ssm-sync/
+            ExpirationInDays: 1
 
   InstanceRole:
     Type: AWS::IAM::Role
@@ -147,6 +153,10 @@ Resources:
               - Effect: Allow
                 Action: s3:GetObject
                 Resource: !Sub "${OutputBucket.Arn}/ssm-input/*"
+              # Native file sync: archives this host returns to Paperclip.
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "${OutputBucket.Arn}/ssm-sync/*"
               - Effect: Allow
                 Action: [s3:GetEncryptionConfiguration, s3:GetBucketLocation]
                 Resource: !GetAtt OutputBucket.Arn
@@ -279,6 +289,10 @@ Resources:
           - Effect: Allow
             Action: [s3:PutObject, s3:DeleteObject]
             Resource: !Sub "${OutputBucket.Arn}/ssm-input/*"
+          # Native file sync: archives the instance returns, read once and deleted.
+          - Effect: Allow
+            Action: [s3:GetObject, s3:DeleteObject]
+            Resource: !Sub "${OutputBucket.Arn}/ssm-sync/*"
           # Without ListBucket a missing object reads as 403 instead of 404,
           # which the plugin can't tell apart from a permissions problem.
           - Effect: Allow

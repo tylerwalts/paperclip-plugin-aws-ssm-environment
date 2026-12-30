@@ -132,7 +132,7 @@ Requirements:
       for the target user.
 - [ ] The workspace path (for example `/home/ubuntu/paperclip`) exists, or the
       target user can create it.
-- [ ] Recommended: the instance role has `s3:PutObject` on the output bucket.
+- [ ] Recommended: the instance role has `s3:PutObject` on the output bucket's `ssm-output/*` and `ssm-sync/*`, and `s3:GetObject` on `ssm-input/*` (required for remote agent runs; see "File sync").
       See [Large command output](#large-command-output).
 
 ### 2. Prepare the Paperclip host
@@ -172,6 +172,11 @@ Attach this IAM policy to the Paperclip host's credentials:
       "Effect": "Allow",
       "Action": ["s3:PutObject", "s3:DeleteObject"],
       "Resource": "arn:aws:s3:::YOUR-OUTPUT-BUCKET/ssm-input/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::YOUR-OUTPUT-BUCKET/ssm-sync/*"
     },
     {
       "Effect": "Allow",
@@ -277,6 +282,37 @@ Required permissions:
 | --- | --- | --- |
 | Instance role | `s3:GetObject` | `<bucket>/ssm-input/*` |
 | Paperclip host | `s3:PutObject`, `s3:DeleteObject` | `<bucket>/ssm-input/*` |
+
+## File sync
+
+Paperclip moves files to and from a remote host through two plugin hooks,
+`environmentSyncIn` and `environmentSyncOut`: its runner provider pack (which
+it stages before every remote agent run, and only through these hooks), the
+agent's workspace and assets on the way in, and results on the way out.
+
+With `outputS3Bucket` set, each mapping moves as one tar archive:
+
+- In: the plugin tars the files on the Paperclip host, uploads the archive and
+  the script that unpacks it under `ssm-input/sync/`, and runs one command that
+  fetches both with `aws s3 cp` and extracts into the workspace.
+- Out: one command tars the files on the instance and uploads the archive to
+  `ssm-sync/`; the plugin downloads it, checks every member, extracts it, and
+  deletes the object. `ssm-sync/` objects expire after a day.
+- Every path on the instance must stay inside the workspace (`remoteCwd`). The
+  plugin checks this on the Paperclip host and again on the instance, through
+  `realpath` and a pinned `/proc/self/fd` handle, so a symlink cannot redirect a
+  write. Files with a mode (secrets) get it before they appear at their path.
+
+Without `outputS3Bucket`, leases are marked `nativeFileSyncUnsupported` and
+Paperclip uses its slower base64 fallback, which cannot stage a provider pack:
+remote agent runs need the bucket.
+
+Required permissions, on top of "Large stdin":
+
+| Principal | Actions | Resource |
+| --- | --- | --- |
+| Instance role | `s3:PutObject` | `<bucket>/ssm-sync/*` |
+| Paperclip host | `s3:GetObject`, `s3:DeleteObject` | `<bucket>/ssm-sync/*` |
 
 ## Troubleshooting
 

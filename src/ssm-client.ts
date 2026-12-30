@@ -578,7 +578,7 @@ async function runSsmCommandLargeOutput(
   return { stdout, stderr, exitCode, timedOut: false };
 }
 
-function buildS3Client(input: SsmAuthInput): S3Client {
+export function buildS3Client(input: SsmAuthInput): S3Client {
   // Same retry posture as the SSM client: large-output reads happen once per
   // command, so a throttle here should back off rather than fail the command.
   const credentials = credentialsFor(input);

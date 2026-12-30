@@ -605,3 +605,45 @@ describe("full lifecycle ordering", () => {
     assertExecutionLifecycle(harness.environmentEvents, ENV_ID);
   });
 });
+
+describe("native file sync", () => {
+  const BUCKET_CONFIG = { ...BASE_CONFIG, outputS3Bucket: "out-bucket" };
+  const lease = {
+    providerLeaseId: "ssm://us-east-1/i-deadbeef/home/ubuntu/paperclip",
+    metadata: { instanceId: "i-deadbeef", remoteCwd: "/home/ubuntu/paperclip" },
+    expiresAt: null,
+  };
+
+  it("advertises both sync hooks, so Paperclip can stage its provider pack", () => {
+    expect(typeof definition.onEnvironmentSyncIn).toBe("function");
+    expect(typeof definition.onEnvironmentSyncOut).toBe("function");
+  });
+
+  it("keeps leases without an output bucket on Paperclip's base64 fallback", async () => {
+    givenHealthyInstance();
+    const harness = makeHarness();
+    const without = await harness.acquireLease({ ...baseParams(), runId: "run-1" });
+    expect(without.metadata).toMatchObject({ nativeFileSyncUnsupported: true });
+    const withBucket = await harness.acquireLease({ ...baseParams(BUCKET_CONFIG), runId: "run-2" });
+    expect(withBucket.metadata).toMatchObject({ nativeFileSyncUnsupported: false });
+    const resumed = await harness.resumeLease({
+      ...baseParams(BUCKET_CONFIG),
+      providerLeaseId: lease.providerLeaseId,
+      leaseMetadata: { ...lease.metadata, nativeFileSyncUnsupported: true },
+    });
+    expect(resumed.metadata).toMatchObject({ nativeFileSyncUnsupported: false });
+  });
+
+  it("refuses to sync without a bucket or a workspace root", async () => {
+    await expect(
+      definition.onEnvironmentSyncIn!({ ...baseParams(), lease, operations: [] }),
+    ).rejects.toThrow(/requires outputS3Bucket/);
+    await expect(
+      definition.onEnvironmentSyncOut!({
+        ...baseParams(BUCKET_CONFIG),
+        lease: { ...lease, metadata: { instanceId: "i-deadbeef" } },
+        operations: [],
+      }),
+    ).rejects.toThrow(/remote dir \(remoteCwd\)/);
+  });
+});

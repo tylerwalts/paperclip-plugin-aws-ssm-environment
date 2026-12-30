@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.2.0 (2026-12-29)
+
+- Upgrading: if you set `outputS3Bucket`, grant the Paperclip host
+  `s3:PutObject` and `s3:DeleteObject` on `<bucket>/ssm-input/*`, and the
+  instance role `s3:GetObject` on the same prefix (see README, "Large stdin").
+  Without them, commands with large stdin fail instead of falling back.
+
 - Stdin over 64 KB goes through the output bucket (`ssm-input/`) when
   `outputS3Bucket` is set: the plugin uploads it and one command fetches it
   with `aws s3 cp`, instead of one `SendCommand` per 32 KB chunk. Paperclip's

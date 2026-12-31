@@ -55,6 +55,9 @@ const ssmDriverConfigSchema = z
       .transform((value) => value ?? null),
     largeOutputTimeoutThresholdMs: z.number().int().positive().default(300_000),
     reuseLease: z.boolean().default(true),
+    // Start the tagged instance when it is stopped, and wait for SSM. Needs
+    // ec2:StartInstances on the instance; without it the error says so.
+    startStoppedInstance: z.boolean().default(true),
   })
   .passthrough();
 

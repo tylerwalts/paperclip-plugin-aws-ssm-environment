@@ -7,6 +7,7 @@ import {
   GetCommandInvocationCommand,
 } from "@aws-sdk/client-ssm";
 import { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
+import { EC2Client, DescribeInstancesCommand, StartInstancesCommand, type InstanceStateName } from "@aws-sdk/client-ec2";
 import {
   SSM_TERMINAL_INSTANCE_HINT,
   SsmDriverError,
@@ -23,6 +24,7 @@ import {
 
 const ssmMock = mockClient(SSMClient);
 const s3Mock = mockClient(S3Client);
+const ec2Mock = mockClient(EC2Client);
 
 describe("ssm-client helpers", () => {
   beforeEach(() => {
@@ -107,6 +109,144 @@ describe("ssm-client helpers", () => {
       ssmMock.on(DescribeInstanceInformationCommand).rejects(new Error("AccessDenied"));
       await expect(resolveSsmInstanceByTag(baseInput)).rejects.toMatchObject({
         message: expect.stringContaining("Failed to query AWS SSM"),
+      });
+    });
+
+    describe("startStopped", () => {
+      const start = { timeoutMs: 2_000, pollMs: 1 };
+      const byId = (id: string) => ({ Filters: [{ Key: "InstanceIds", Values: [id] }] });
+      const awsError = (name: string, message: string) => Object.assign(new Error(message), { name });
+      // SSM lists no stopped instance at all; EC2 is where the plugin finds it.
+      const ssmListsNothingForTheTag = () =>
+        ssmMock.on(DescribeInstanceInformationCommand, { Filters: [{ Key: "tag:Paperclip", Values: ["runner-prod"] }] }).resolves({
+          InstanceInformationList: [],
+        });
+      const ec2Has = (...instances: Array<[string, string]>) =>
+        ec2Mock.on(DescribeInstancesCommand).resolves({
+          Reservations: [{ Instances: instances.map(([InstanceId, Name]) => ({ InstanceId, State: { Name: Name as InstanceStateName } })) }],
+        });
+
+      beforeEach(() => ec2Mock.reset());
+
+      it("finds the stopped instance by tag in EC2, starts it, and waits until SSM reports it online", async () => {
+        ssmListsNothingForTheTag();
+        ssmMock
+          .on(DescribeInstanceInformationCommand, byId("i-stopped"))
+          .resolvesOnce({ InstanceInformationList: [] })
+          .resolvesOnce({ InstanceInformationList: [{ InstanceId: "i-stopped", PingStatus: "ConnectionLost" }] })
+          .resolves({ InstanceInformationList: [{ InstanceId: "i-stopped", PingStatus: "Online", PlatformType: "Linux" }] });
+        ec2Has(["i-stopped", "stopped"]);
+        ec2Mock.on(StartInstancesCommand).resolves({
+          StartingInstances: [{ InstanceId: "i-stopped", PreviousState: { Name: "stopped" }, CurrentState: { Name: "pending" } }],
+        });
+
+        const resolved = await resolveSsmInstanceByTag({ ...baseInput, startStopped: start });
+
+        expect(resolved).toMatchObject({ instanceId: "i-stopped", pingStatus: "Online", platformType: "Linux" });
+        expect(ec2Mock.commandCalls(DescribeInstancesCommand)[0].args[0].input).toEqual({
+          Filters: [
+            { Name: "tag:Paperclip", Values: ["runner-prod"] },
+            { Name: "instance-state-name", Values: ["pending", "stopping", "stopped"] },
+          ],
+        });
+        expect(ec2Mock.commandCalls(StartInstancesCommand).map((call) => call.args[0].input)).toEqual([
+          { InstanceIds: ["i-stopped"] },
+        ]);
+      });
+
+      it("never asks EC2 when startStopped is not set", async () => {
+        ssmListsNothingForTheTag();
+        ec2Has(["i-stopped", "stopped"]);
+
+        await expect(resolveSsmInstanceByTag(baseInput)).rejects.toThrow("No online SSM-managed instance");
+        expect(ec2Mock.calls()).toHaveLength(0);
+      });
+
+      it("uses an online instance without asking EC2", async () => {
+        ssmMock.on(DescribeInstanceInformationCommand).resolves({
+          InstanceInformationList: [{ InstanceId: "i-online", PingStatus: "Online" }],
+        });
+
+        const resolved = await resolveSsmInstanceByTag({ ...baseInput, startStopped: start });
+        expect(resolved.instanceId).toBe("i-online");
+        expect(ec2Mock.calls()).toHaveLength(0);
+      });
+
+      it("keeps the plain error when EC2 has no offline instance with the tag either", async () => {
+        ssmListsNothingForTheTag();
+        ec2Mock.on(DescribeInstancesCommand).resolves({ Reservations: [] });
+
+        await expect(resolveSsmInstanceByTag({ ...baseInput, startStopped: start })).rejects.toThrow(
+          "No online SSM-managed instance matches tag Paperclip=runner-prod in us-east-1.",
+        );
+        expect(ec2Mock.commandCalls(StartInstancesCommand)).toHaveLength(0);
+      });
+
+      it("starts nothing when several offline instances carry the tag", async () => {
+        ssmListsNothingForTheTag();
+        ec2Has(["i-aaa", "stopped"], ["i-bbb", "stopping"]);
+
+        await expect(resolveSsmInstanceByTag({ ...baseInput, startStopped: start })).rejects.toThrow(
+          /Several EC2 instances with the tag are offline \(i-aaa \(stopped\), i-bbb \(stopping\)\)/,
+        );
+        expect(ec2Mock.commandCalls(StartInstancesCommand)).toHaveLength(0);
+      });
+
+      it("waits out an instance that is still stopping, then starts it", async () => {
+        ssmListsNothingForTheTag();
+        ssmMock.on(DescribeInstanceInformationCommand, byId("i-stopping")).resolves({
+          InstanceInformationList: [{ InstanceId: "i-stopping", PingStatus: "Online" }],
+        });
+        ec2Has(["i-stopping", "stopping"]);
+        ec2Mock
+          .on(StartInstancesCommand)
+          .rejectsOnce(awsError("IncorrectInstanceState", "The instance 'i-stopping' is not in a state from which it can be started."))
+          .resolves({ StartingInstances: [{ InstanceId: "i-stopping", CurrentState: { Name: "pending" } }] });
+
+        const resolved = await resolveSsmInstanceByTag({ ...baseInput, startStopped: start });
+        expect(resolved.instanceId).toBe("i-stopping");
+        expect(ec2Mock.commandCalls(StartInstancesCommand)).toHaveLength(2);
+      });
+
+      it("names ec2:DescribeInstances when the lookup is refused", async () => {
+        ssmListsNothingForTheTag();
+        ec2Mock.on(DescribeInstancesCommand).rejects(
+          awsError("UnauthorizedOperation", "You are not authorized to perform this operation."),
+        );
+
+        await expect(resolveSsmInstanceByTag({ ...baseInput, startStopped: start })).rejects.toThrow(
+          /looking for a stopped one in EC2 failed: .*Grant the Paperclip host ec2:DescribeInstances, or set startStoppedInstance to false/,
+        );
+      });
+
+      it("names ec2:StartInstances when starting is refused", async () => {
+        ssmListsNothingForTheTag();
+        ec2Has(["i-stopped", "stopped"]);
+        ec2Mock.on(StartInstancesCommand).rejects(
+          awsError("UnauthorizedOperation", "You are not authorized to perform this operation."),
+        );
+
+        await expect(resolveSsmInstanceByTag({ ...baseInput, startStopped: start })).rejects.toThrow(
+          /i-stopped .* is stopped, and starting it failed: .*Grant the Paperclip host ec2:StartInstances on the instance, or set startStoppedInstance to false/,
+        );
+      });
+
+      it("reports an instance EC2 no longer knows as terminal", async () => {
+        ssmListsNothingForTheTag();
+        ec2Has(["i-gone", "stopped"]);
+        ec2Mock.on(StartInstancesCommand).rejects(awsError("InvalidInstanceID.NotFound", "The instance ID 'i-gone' does not exist"));
+
+        await expect(resolveSsmInstanceByTag({ ...baseInput, startStopped: start })).rejects.toThrow(SSM_TERMINAL_INSTANCE_HINT);
+      });
+
+      it("gives up with a retryable message when SSM never reports the instance online", async () => {
+        ssmMock.on(DescribeInstanceInformationCommand).resolves({ InstanceInformationList: [] });
+        ec2Has(["i-slow", "pending"]);
+        ec2Mock.on(StartInstancesCommand).resolves({ StartingInstances: [{ InstanceId: "i-slow", CurrentState: { Name: "pending" } }] });
+
+        await expect(
+          resolveSsmInstanceByTag({ ...baseInput, startStopped: { timeoutMs: 30, pollMs: 5 } }),
+        ).rejects.toThrow(/Started i-slow .* hasn't reported it online within 0s\. .*the next attempt picks it up/);
       });
     });
   });

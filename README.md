@@ -9,7 +9,9 @@ keys.
 
 The plugin resolves the target instance by EC2 tag. It runs each agent command
 through SSM `SendCommand` (`AWS-RunShellScript`). Paperclip does not create,
-stop, or terminate the instance. You own its lifecycle.
+stop, or terminate the instance. You own its lifecycle. If the instance is
+stopped when a run starts, the plugin starts it (see
+[Stopped instances](#stopped-instances)).
 
 ## Why use this
 
@@ -165,6 +167,16 @@ Attach this IAM policy to the Paperclip host's credentials:
     },
     {
       "Effect": "Allow",
+      "Action": "ec2:DescribeInstances",
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ec2:StartInstances",
+      "Resource": "arn:aws:ec2:YOUR-REGION:YOUR-ACCOUNT:instance/YOUR-INSTANCE-ID"
+    },
+    {
+      "Effect": "Allow",
       "Action": "s3:GetObject",
       "Resource": "arn:aws:s3:::YOUR-OUTPUT-BUCKET/ssm-output/*"
     },
@@ -188,6 +200,9 @@ Attach this IAM policy to the Paperclip host's credentials:
 ```
 
 - Replace `YOUR-OUTPUT-BUCKET` with the `outputS3Bucket` value.
+- The two `ec2:` statements are only for [stopped instances](#stopped-instances).
+  Leave them out, and set `startStoppedInstance` to `false`, if Paperclip must
+  never start the instance.
 - If you do not set `outputS3Bucket`, remove the three S3 statements.
 - `s3:ListBucket` makes a missing object return 404 instead of 403. Without
   it, the plugin cannot tell a missing object from a permissions error.
@@ -236,6 +251,27 @@ The reference bastion creates that role when you deploy it with
 `OperatorPrincipalArn` set to the Paperclip host's role ARN.
 `bastion.sh config` then prints the `assumeRoleArn` value. The Paperclip host
 needs only `sts:AssumeRole` on it.
+
+## Stopped instances
+
+When a lease is acquired or resumed (or **Test connection** runs) and no
+instance with the tag is online in SSM, the plugin looks in EC2 for an instance
+with the tag that is stopped, stopping or still booting. SSM doesn't list a
+stopped instance at all. If there is exactly one, the plugin starts it and
+waits for SSM to report it online. That usually takes under two
+minutes, and the run then proceeds as usual. So you can stop an idle instance
+to save cost without breaking the next run.
+
+- It needs `ec2:DescribeInstances` (EC2 allows it only on `"*"`) and
+  `ec2:StartInstances` on the instance. Without them the run fails with an
+  error that names the missing permission. The plugin never stops or terminates an
+  instance.
+- An instance that is still stopping is started once it has stopped.
+- With several offline instances on the tag, none is started.
+- The plugin declares a 5-minute acquire timeout (`defaultAcquireTimeoutMs`)
+  so the wait fits. If Paperclip gives up first, its retry finds the instance
+  already starting.
+- Set `startStoppedInstance` to `false` to fail instead, as before.
 
 ## Large command output
 

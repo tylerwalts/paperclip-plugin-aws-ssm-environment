@@ -6,7 +6,7 @@ import {
   assertExecutionLifecycle,
 } from "@paperclipai/plugin-sdk";
 import manifest from "../manifest.js";
-import plugin from "../plugin.js";
+import plugin, { START_STOPPED_INSTANCE_TIMEOUT_MS } from "../plugin.js";
 import {
   assertSsmCliAvailable,
   resolveSsmInstanceByTag,
@@ -172,6 +172,23 @@ describe("validateConfig", () => {
     });
     expect(result.ok).toBe(true);
     expect(result.normalizedConfig).toMatchObject({ outputS3Bucket: null });
+  });
+});
+
+describe("starting a stopped instance", () => {
+  it("asks the resolver to start a stopped instance by default", async () => {
+    givenHealthyInstance();
+    await makeHarness().acquireLease({ ...baseParams(), runId: "run-1" });
+    expect(mockedResolve).toHaveBeenCalledWith(
+      expect.objectContaining({ startStopped: { timeoutMs: START_STOPPED_INSTANCE_TIMEOUT_MS } }),
+    );
+    expect(START_STOPPED_INSTANCE_TIMEOUT_MS).toBeLessThan(manifest.environmentDrivers![0].defaultAcquireTimeoutMs!);
+  });
+
+  it("leaves a stopped instance alone with startStoppedInstance false", async () => {
+    givenHealthyInstance();
+    await makeHarness().acquireLease({ ...baseParams({ ...BASE_CONFIG, startStoppedInstance: false }), runId: "run-1" });
+    expect(mockedResolve).toHaveBeenCalledWith(expect.objectContaining({ startStopped: null }));
   });
 });
 

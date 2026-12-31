@@ -28,6 +28,15 @@ function leaseString(metadata: Record<string, unknown> | undefined, key: string)
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
+/**
+ * How long one acquire, resume or probe waits for a stopped instance to boot.
+ * Under the manifest's defaultAcquireTimeoutMs, so a fresh acquire gets a clear
+ * error rather than an RPC deadline. A resume's deadline is shorter (90s at
+ * Paperclip's pinned commit); Paperclip retries it, and the retry finds the
+ * instance already starting.
+ */
+export const START_STOPPED_INSTANCE_TIMEOUT_MS = 240_000;
+
 async function resolveInstanceAndWorkspace(config: SsmDriverConfig): Promise<{
   instanceId: string;
   platformType: string | null;
@@ -41,6 +50,7 @@ async function resolveInstanceAndWorkspace(config: SsmDriverConfig): Promise<{
     assumeRoleArn: config.assumeRoleArn,
     tagKey: config.tagKey,
     tagValue: config.tagValue,
+    startStopped: config.startStoppedInstance ? { timeoutMs: START_STOPPED_INSTANCE_TIMEOUT_MS } : null,
   });
 
   const remoteWorkspacePath = config.remoteWorkspacePath;

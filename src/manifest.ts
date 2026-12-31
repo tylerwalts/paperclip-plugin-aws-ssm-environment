@@ -25,6 +25,9 @@ const manifest: PaperclipPluginManifestV1 = {
       description:
         "Targets an existing SSM-managed instance resolved by EC2 tag; executes commands via SSM SendCommand (AWS-RunShellScript). The instance is never created or destroyed by Paperclip.",
       supportsReusableLeases: true,
+      // Paperclip's default 30s plugin RPC deadline is too short to start a
+      // stopped instance and wait for SSM (startStoppedInstance).
+      defaultAcquireTimeoutMs: 300_000,
       configSchema: {
         type: "object",
         required: ["region", "tagKey", "tagValue", "remoteWorkspacePath"],
@@ -55,7 +58,7 @@ const manifest: PaperclipPluginManifestV1 = {
             type: "string",
             title: "EC2 tag value",
             description:
-              "Tag value that must match exactly one online SSM-managed instance.",
+              "Tag value that must match exactly one SSM-managed instance.",
           },
           remoteWorkspacePath: {
             type: "string",
@@ -80,6 +83,14 @@ const manifest: PaperclipPluginManifestV1 = {
           reuseLease: {
             type: "boolean",
             title: "Reuse leases across runs",
+            default: true,
+            "x-paperclip-advanced": true,
+          },
+          startStoppedInstance: {
+            type: "boolean",
+            title: "Start the instance when it is stopped",
+            description:
+              "When the tagged instance is stopped, start it and wait for SSM (usually under two minutes) instead of failing. The Paperclip host needs ec2:StartInstances on the instance.",
             default: true,
             "x-paperclip-advanced": true,
           },

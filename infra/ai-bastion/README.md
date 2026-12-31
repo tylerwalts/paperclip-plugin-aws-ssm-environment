@@ -12,7 +12,7 @@ needs only the AWS CLI. You don't need CDK, Terraform, or Node.
 | Security group | Egress only. No inbound ports and no SSH key. All access goes through SSM |
 | Instance role | `AmazonSSMManagedInstanceCore`, write access to `ssm-output/` in the bucket, and Bedrock invoke (unless `ClaudeAuth=none`) |
 | S3 bucket | Large command output. Objects expire after 14 days |
-| `PaperclipHostPolicy` | Managed policy to attach to the Paperclip host's IAM user or role. Scoped to this instance and bucket |
+| `PaperclipHostPolicy` | Managed policy to attach to the Paperclip host's IAM user or role. Scoped to this instance and bucket, plus `ec2:DescribeInstances` and `ec2:StartInstances` so a run can find and start a stopped bastion |
 
 First boot installs git, ripgrep, build tools, Node 24, and the agent CLIs in
 `NpmPackages` (default: Claude Code). Agent workspaces live in `/opt/paperclip`.
@@ -44,7 +44,7 @@ export AWS_PROFILE=my-profile AWS_REGION=us-east-1   # whichever account and reg
 ./bastion.sh config      # print the Paperclip settings again
 ./bastion.sh connect     # interactive shell (as ssm-user; `sudo -i` for root)
 ./bastion.sh connect 'claude --version'
-./bastion.sh stop        # stop paying for compute; the workspace is kept
+./bastion.sh stop        # stop paying for compute; the workspace is kept (the next run starts it)
 ./bastion.sh start
 ./bastion.sh destroy     # delete everything, including the workspace
 ```

@@ -95,13 +95,28 @@ cmd_deploy() {
     --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset \
     ${overrides[@]+--parameter-overrides "${overrides[@]}"}
 
-  cmd_status
+  # A stopped bastion stays stopped through an update; the next run starts it.
+  if [ "$(instance_state)" = stopped ]; then
+    echo "$(output InstanceId) is stopped, so not waiting for it. '$0 start' or the next Paperclip run starts it."
+  else
+    cmd_status
+  fi
   cmd_config
 }
 
+instance_state() {
+  aws_ ec2 describe-instances --instance-ids "$(output InstanceId)" \
+    --query 'Reservations[0].Instances[0].State.Name' --output text
+}
+
 cmd_status() {
-  local instance_id ping=""
+  local instance_id ping="" state
   instance_id="$(output InstanceId)"
+  # Fail fast: a stopped instance never comes online by waiting.
+  state="$(instance_state)"
+  case "$state" in
+    stopped|stopping) die "$instance_id is $state. Run '$0 start', or let the next Paperclip run start it." ;;
+  esac
   echo "Waiting for $instance_id to come online in SSM..."
   for _ in $(seq 60); do
     ping="$(aws_ ssm describe-instance-information --filters Key=InstanceIds,Values="$instance_id" \

@@ -321,6 +321,16 @@ Resources:
             Resource:
               - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Instance}"
               - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-StartInteractiveCommand"
+          # startStoppedInstance: a run starts the bastion when it was stopped
+          # to save cost. Start only, never stop or terminate. SSM doesn't list
+          # a stopped instance, so the plugin finds it in EC2 by tag; that read
+          # has no resource-level permissions.
+          - Effect: Allow
+            Action: ec2:DescribeInstances
+            Resource: "*"
+          - Effect: Allow
+            Action: ec2:StartInstances
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Instance}"
           - Effect: Allow
             Action: ssm:TerminateSession
             Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:session/*"

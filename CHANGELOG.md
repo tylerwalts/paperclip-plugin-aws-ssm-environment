@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Upgrading: grant the Paperclip host `ec2:DescribeInstances` (on `"*"`, the
+  only resource EC2 allows for it) and `ec2:StartInstances` on the instance;
+  the reference bastion's `PaperclipHostPolicy` now does. Without them, a run
+  against a stopped instance fails with an error naming the missing
+  permission. New dependency: `@aws-sdk/client-ec2`.
+- A stopped instance no longer fails the run. When no instance with the tag is
+  online in SSM, acquire, resume and probe look in EC2 for one with the tag
+  that is stopped, stopping or booting (SSM doesn't list a stopped instance).
+  If there is exactly one, they start it and wait up to 4 minutes for SSM to
+  report it online. The manifest declares `defaultAcquireTimeoutMs: 300000`, since
+  Paperclip's default 30 s plugin RPC deadline is too short for a boot. On by
+  default; `startStoppedInstance: false` restores the old error.
+- Reference bastion: `bastion.sh status` fails at once on a stopped instance
+  instead of waiting 10 minutes for it to come online, and `deploy` no longer
+  waits on one: a stopped bastion stays stopped through a stack update.
+
 ## 0.3.2 (2026-12-30)
 
 - Reference bastion: a systemd timer stops orphaned callback bridges. Paperclip

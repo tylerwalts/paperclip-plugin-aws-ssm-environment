@@ -11,6 +11,7 @@ import {
   type InstanceInformation,
 } from "@aws-sdk/client-ssm";
 import { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
+import { EC2Client, DescribeInstancesCommand, StartInstancesCommand } from "@aws-sdk/client-ec2";
 import { fromIni } from "@aws-sdk/credential-provider-ini";
 import { fromTemporaryCredentials } from "@aws-sdk/credential-providers";
 import type { AwsCredentialIdentityProvider } from "@aws-sdk/types";
@@ -42,6 +43,12 @@ export interface SsmResolveTagInput {
   assumeRoleArn?: string | null;
   tagKey: string;
   tagValue: string;
+  /**
+   * When no matching instance is online but exactly one EC2 instance with the
+   * tag is registered and offline (stopped, or still booting), start it and
+   * wait for SSM to report it online. Null leaves an offline instance an error.
+   */
+  startStopped?: { timeoutMs: number; pollMs?: number } | null;
 }
 
 export interface SsmResolvedInstance {
@@ -127,6 +134,11 @@ function buildSsmClient(input: SsmAuthInput): SSMClient {
   return new SSMClient({ region: input.region, ...(credentials ? { credentials } : {}), ...SSM_RETRY_CONFIG });
 }
 
+function buildEc2Client(input: SsmAuthInput): EC2Client {
+  const credentials = credentialsFor(input);
+  return new EC2Client({ region: input.region, ...(credentials ? { credentials } : {}), ...SSM_RETRY_CONFIG });
+}
+
 /**
  * Whether the error means this instance will never serve a command again, as
  * opposed to a transient condition worth retrying.
@@ -152,6 +164,37 @@ const TERMINAL_SSM_ERROR_NAMES = new Set([
 export const SSM_TERMINAL_INSTANCE_HINT =
   "The instance is gone or no longer reachable by SSM; this will not succeed on retry.";
 
+async function describeInstanceInformation(
+  input: SsmAuthInput,
+  filter: { Key: string; Values: string[] },
+  what: string,
+): Promise<Array<InstanceInformation & { InstanceId: string }>> {
+  const client = buildSsmClient(input);
+  try {
+    const response = await client.send(
+      new DescribeInstanceInformationCommand({ Filters: [filter], MaxResults: 50 }),
+    );
+    return (response.InstanceInformationList ?? []).filter(
+      (entry): entry is InstanceInformation & { InstanceId: string } =>
+        typeof entry.InstanceId === "string" && entry.InstanceId.length > 0,
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new SsmDriverError(`Failed to query AWS SSM for ${what}: ${message}`);
+  } finally {
+    client.destroy();
+  }
+}
+
+function toResolved(match: InstanceInformation & { InstanceId: string }): SsmResolvedInstance {
+  return {
+    instanceId: match.InstanceId,
+    pingStatus: match.PingStatus ?? "Online",
+    computerName: match.ComputerName ?? null,
+    platformType: match.PlatformType ?? null,
+  };
+}
+
 export async function resolveSsmInstanceByTag(
   input: SsmResolveTagInput,
 ): Promise<SsmResolvedInstance> {
@@ -161,48 +204,141 @@ export async function resolveSsmInstanceByTag(
     throw new SsmDriverError("SSM tag key and tag value are both required.");
   }
 
-  const client = buildSsmClient(input);
-  let response;
-  try {
-    response = await client.send(
-      new DescribeInstanceInformationCommand({
-        Filters: [{ Key: `tag:${tagKey}`, Values: [tagValue] }],
-        MaxResults: 50,
-      }),
-    );
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new SsmDriverError(`Failed to query AWS SSM for tag ${tagKey}=${tagValue}: ${message}`);
-  } finally {
-    client.destroy();
-  }
-
-  const matches = (response.InstanceInformationList ?? []).filter(
-    (entry): entry is InstanceInformation & { InstanceId: string } =>
-      typeof entry.InstanceId === "string" &&
-      entry.InstanceId.length > 0 &&
-      entry.PingStatus === "Online",
+  const listed = await describeInstanceInformation(
+    input,
+    { Key: `tag:${tagKey}`, Values: [tagValue] },
+    `tag ${tagKey}=${tagValue}`,
   );
+  const matches = listed.filter((entry) => entry.PingStatus === "Online");
 
-  if (matches.length === 0) {
-    throw new SsmDriverError(
-      `No online SSM-managed instance matches tag ${tagKey}=${tagValue} in ${input.region}.`,
-    );
-  }
   if (matches.length > 1) {
     const ids = matches.map((entry) => entry.InstanceId).join(", ");
     throw new SsmDriverError(
       `Multiple SSM-managed instances match tag ${tagKey}=${tagValue} in ${input.region}: ${ids}. Narrow the tag value to a single host.`,
     );
   }
+  if (matches.length === 1) return toResolved(matches[0]);
 
-  const match = matches[0];
-  return {
-    instanceId: match.InstanceId,
-    pingStatus: match.PingStatus ?? "Online",
-    computerName: match.ComputerName ?? null,
-    platformType: match.PlatformType ?? null,
-  };
+  const noneOnline = `No online SSM-managed instance matches tag ${tagKey}=${tagValue} in ${input.region}.`;
+  if (!input.startStopped) throw new SsmDriverError(noneOnline);
+  // SSM doesn't list a stopped EC2 instance at all, so EC2 is asked for
+  // instances with the tag that are stopped, stopping or still booting.
+  const offline = await findOfflineInstances(input, tagKey, tagValue);
+  if (offline.length === 0) throw new SsmDriverError(noneOnline);
+  if (offline.length > 1) {
+    const ids = offline.map((entry) => `${entry.instanceId} (${entry.state})`).join(", ");
+    throw new SsmDriverError(
+      `${noneOnline} Several EC2 instances with the tag are offline (${ids}), so none is started. Narrow the tag value to a single host.`,
+    );
+  }
+  return startAndAwaitOnline(input, offline[0], input.startStopped);
+}
+
+/** EC2 states a run can wait out: pending boots on its own, the others are started. */
+const STARTABLE_STATES = ["pending", "stopping", "stopped"];
+
+async function findOfflineInstances(
+  input: SsmResolveTagInput,
+  tagKey: string,
+  tagValue: string,
+): Promise<Array<{ instanceId: string; state: string }>> {
+  const ec2 = buildEc2Client(input);
+  try {
+    const response = await ec2.send(
+      new DescribeInstancesCommand({
+        Filters: [
+          { Name: `tag:${tagKey}`, Values: [tagValue] },
+          { Name: "instance-state-name", Values: STARTABLE_STATES },
+        ],
+      }),
+    );
+    return (response.Reservations ?? [])
+      .flatMap((reservation) => reservation.Instances ?? [])
+      .filter((instance) => typeof instance.InstanceId === "string")
+      .map((instance) => ({ instanceId: instance.InstanceId!, state: instance.State?.Name ?? "unknown" }));
+  } catch (error) {
+    throw permissionAwareError(error, `No online SSM-managed instance matches tag ${tagKey}=${tagValue}, and looking for a stopped one in EC2 failed`, "ec2:DescribeInstances");
+  } finally {
+    ec2.destroy();
+  }
+}
+
+function permissionAwareError(error: unknown, context: string, action: string): SsmDriverError {
+  const name = error instanceof Error ? error.name : "";
+  const message = error instanceof Error ? error.message : String(error);
+  if (name === "UnauthorizedOperation" || name === "AccessDenied" || name === "AccessDeniedException" || /not authorized/i.test(message)) {
+    return new SsmDriverError(
+      `${context}: ${message}. Grant the Paperclip host ${action}${action === "ec2:DescribeInstances" ? "" : " on the instance"}, or set startStoppedInstance to false.`,
+    );
+  }
+  return new SsmDriverError(`${context}: ${message}`);
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Starts an offline instance and waits until SSM reports it online.
+ *
+ * Safe to repeat: Paperclip retries an acquire or resume that outlives its RPC
+ * deadline, and StartInstances on a pending or running instance changes
+ * nothing. An instance still stopping can't be started yet, so that is retried
+ * until the deadline.
+ */
+async function startAndAwaitOnline(
+  input: SsmResolveTagInput,
+  entry: { instanceId: string; state: string },
+  options: { timeoutMs: number; pollMs?: number },
+): Promise<SsmResolvedInstance> {
+  const instanceId = entry.instanceId;
+  const pollMs = options.pollMs ?? 5_000;
+  const deadline = Date.now() + options.timeoutMs;
+  const ec2 = buildEc2Client(input);
+  try {
+    for (;;) {
+      try {
+        const response = await ec2.send(new StartInstancesCommand({ InstanceIds: [instanceId] }));
+        const change = response.StartingInstances?.[0];
+        console.info(
+          `[ssm-start] starting ${instanceId} (tag ${input.tagKey}=${input.tagValue}): ${change?.PreviousState?.Name ?? entry.state} -> ${change?.CurrentState?.Name ?? "?"}`,
+        );
+        break;
+      } catch (error) {
+        const name = error instanceof Error ? error.name : "";
+        const message = error instanceof Error ? error.message : String(error);
+        if (name === "IncorrectInstanceState" && Date.now() + pollMs < deadline) {
+          // Still stopping, most likely; it can be started once it has stopped.
+          await sleep(pollMs);
+          continue;
+        }
+        if (name.startsWith("InvalidInstanceID")) {
+          throw new SsmDriverError(`${instanceId} no longer exists in EC2. ${SSM_TERMINAL_INSTANCE_HINT}`);
+        }
+        throw permissionAwareError(
+          error,
+          `${instanceId} (tag ${input.tagKey}=${input.tagValue}) is ${entry.state}, and starting it failed`,
+          "ec2:StartInstances",
+        );
+      }
+    }
+  } finally {
+    ec2.destroy();
+  }
+
+  while (Date.now() < deadline) {
+    await sleep(pollMs);
+    const [current] = await describeInstanceInformation(
+      input,
+      { Key: "InstanceIds", Values: [instanceId] },
+      `instance ${instanceId}`,
+    );
+    if (current?.PingStatus === "Online") {
+      console.info(`[ssm-start] ${instanceId} is online in SSM`);
+      return toResolved(current);
+    }
+  }
+  throw new SsmDriverError(
+    `Started ${instanceId} (tag ${input.tagKey}=${input.tagValue}), but SSM hasn't reported it online within ${Math.round(options.timeoutMs / 1000)}s. A boot usually takes under two minutes; the next attempt picks it up.`,
+  );
 }
 
 export interface SsmStartSessionInput {

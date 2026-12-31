@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.0 (2026-12-30)
+
 - Upgrading: grant the Paperclip host `ec2:DescribeInstances` (on `"*"`, the
   only resource EC2 allows for it) and `ec2:StartInstances` on the instance;
   the reference bastion's `PaperclipHostPolicy` now does. Without them, a run

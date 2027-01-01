@@ -3,7 +3,7 @@ import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
 const manifest: PaperclipPluginManifestV1 = {
   id: "aws-ssm-environment",
   apiVersion: 1,
-  version: "0.4.0",
+  version: "0.4.1",
   displayName: "AWS SSM Environment",
   description:
     "Run agents on a persistent EC2/hybrid instance over AWS Systems Manager (no inbound SSH). Resolves the target by EC2 tag and executes via SSM SendCommand.",

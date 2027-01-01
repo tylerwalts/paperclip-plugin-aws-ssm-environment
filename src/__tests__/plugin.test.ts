@@ -6,6 +6,7 @@ import {
   assertExecutionLifecycle,
 } from "@paperclipai/plugin-sdk";
 import manifest from "../manifest.js";
+import { log, setLogger } from "../log.js";
 import plugin, { START_STOPPED_INSTANCE_TIMEOUT_MS } from "../plugin.js";
 import {
   assertSsmCliAvailable,
@@ -90,6 +91,20 @@ describe("manifest", () => {
     expect(driver.kind).toBe("sandbox_provider");
     expect(driver.supportsReusableLeases).toBe(true);
     expect(driver.configSchema).toBeDefined();
+  });
+});
+
+describe("setup", () => {
+  it("sends the driver's own log lines to the host logger", async () => {
+    const info = vi.fn();
+    const logger = { info, warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    await definition.setup({ logger } as unknown as Parameters<typeof definition.setup>[0]);
+    try {
+      log.info("[ssm-start] hello");
+      expect(info).toHaveBeenCalledWith("[ssm-start] hello", undefined);
+    } finally {
+      setLogger(null);
+    }
   });
 });
 

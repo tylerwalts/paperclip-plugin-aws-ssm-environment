@@ -22,6 +22,7 @@ import {
   resolveSsmInstanceByTag,
   runSsmCommand,
 } from "./ssm-client.js";
+import { setLogger } from "./log.js";
 
 function leaseString(metadata: Record<string, unknown> | undefined, key: string): string | null {
   const value = metadata?.[key];
@@ -143,7 +144,9 @@ function resolveSyncTarget(params: PluginEnvironmentSyncInParams | PluginEnviron
 const FILE_SYNC_TIMEOUT_MS = 300_000;
 
 const plugin = definePlugin({
-  async setup() {},
+  async setup(ctx) {
+    setLogger(ctx.logger);
+  },
 
   async onHealth() {
     return { status: "ok", message: "AWS SSM environment plugin worker is running" };

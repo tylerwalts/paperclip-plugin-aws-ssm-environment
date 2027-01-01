@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mockClient } from "aws-sdk-client-mock";
+import { setLogger } from "../log.js";
 import {
   SSMClient,
   DescribeInstanceInformationCommand,
@@ -140,9 +141,22 @@ describe("ssm-client helpers", () => {
           StartingInstances: [{ InstanceId: "i-stopped", PreviousState: { Name: "stopped" }, CurrentState: { Name: "pending" } }],
         });
 
-        const resolved = await resolveSsmInstanceByTag({ ...baseInput, startStopped: start });
+        const logged: string[] = [];
+        const record = (message: string) => { logged.push(message); };
+        setLogger({ info: record, warn: record, error: record, debug: () => {} });
+        let resolved;
+        try {
+          resolved = await resolveSsmInstanceByTag({ ...baseInput, startStopped: start });
+        } finally {
+          setLogger(null);
+        }
 
         expect(resolved).toMatchObject({ instanceId: "i-stopped", pingStatus: "Online", platformType: "Linux" });
+        // Through the host's logger: a worker's stdout is Paperclip's RPC channel, not its log.
+        expect(logged).toEqual([
+          "[ssm-start] starting i-stopped (tag Paperclip=runner-prod): stopped -> pending",
+          "[ssm-start] i-stopped is online in SSM",
+        ]);
         expect(ec2Mock.commandCalls(DescribeInstancesCommand)[0].args[0].input).toEqual({
           Filters: [
             { Name: "tag:Paperclip", Values: ["runner-prod"] },

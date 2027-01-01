@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The driver's own messages now reach Paperclip's server log. They went through
+  `console.info`, but a plugin worker's stdout is Paperclip's JSON-RPC channel,
+  so lines such as `[ssm-start] starting i-… : stopped -> pending` never
+  appeared. They now go through `ctx.logger` (logged as `[plugin] …`), and to
+  stderr before `setup` runs. The per-command `[ssm-largeOutput] activated`
+  line is now debug level, since it fired on every large command.
+
 ## 0.4.0 (2026-12-30)
 
 - Upgrading: grant the Paperclip host `ec2:DescribeInstances` (on `"*"`, the

@@ -15,6 +15,7 @@ import { EC2Client, DescribeInstancesCommand, StartInstancesCommand } from "@aws
 import { fromIni } from "@aws-sdk/credential-provider-ini";
 import { fromTemporaryCredentials } from "@aws-sdk/credential-providers";
 import type { AwsCredentialIdentityProvider } from "@aws-sdk/types";
+import { log } from "./log.js";
 
 const execFileP = promisify(execFile);
 
@@ -298,7 +299,7 @@ async function startAndAwaitOnline(
       try {
         const response = await ec2.send(new StartInstancesCommand({ InstanceIds: [instanceId] }));
         const change = response.StartingInstances?.[0];
-        console.info(
+        log.info(
           `[ssm-start] starting ${instanceId} (tag ${input.tagKey}=${input.tagValue}): ${change?.PreviousState?.Name ?? entry.state} -> ${change?.CurrentState?.Name ?? "?"}`,
         );
         break;
@@ -332,7 +333,7 @@ async function startAndAwaitOnline(
       `instance ${instanceId}`,
     );
     if (current?.PingStatus === "Online") {
-      console.info(`[ssm-start] ${instanceId} is online in SSM`);
+      log.info(`[ssm-start] ${instanceId} is online in SSM`);
       return toResolved(current);
     }
   }
@@ -491,7 +492,7 @@ export async function runSsmCommand(input: SsmRunCommandInput): Promise<SsmRunCo
   // This must be checked BEFORE the stdin path since the largeOutput handler
   // also handles stdin (writes it to a file).
   if (input.largeOutput) {
-    console.error(`[ssm-largeOutput] activated for instance=${input.instanceId} bucket=${input.outputS3Bucket} hasStdin=${!!(input.stdin?.length)}`);
+    log.debug(`[ssm-largeOutput] activated for instance=${input.instanceId} bucket=${input.outputS3Bucket} hasStdin=${!!(input.stdin?.length)}`);
     return await runSsmCommandLargeOutput(input, timeoutMs, timeoutSec);
   }
 
@@ -806,7 +807,7 @@ async function readCommandStream(input: {
           + "the Paperclip host can access that bucket.",
       );
     }
-    console.error(
+    log.warn(
       `[ssm-largeOutput] S3 ${input.stream} unreadable, using SSM's inline copy instead: `
         + `bucket=${input.bucket} key=${input.key} error=${msg}`,
     );

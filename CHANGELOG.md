@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.1 (2026-12-31)
+
 - The driver's own messages now reach Paperclip's server log. They went through
   `console.info`, but a plugin worker's stdout is Paperclip's JSON-RPC channel,
   so lines such as `[ssm-start] starting i-… : stopped -> pending` never
